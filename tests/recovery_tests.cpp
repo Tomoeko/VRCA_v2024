@@ -1,0 +1,1411 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "vrca/animation.hpp"
+#include "vrca/controller.hpp"
+#include "vrca/controller_compare.hpp"
+#include "vrca/mesh_cache.hpp"
+#include "vrca/project.hpp"
+#include "vrca/publication.hpp"
+#include "vrca/shader_catalog.hpp"
+#include "vrca/shader_compare.hpp"
+#include "vrca/shader_export.hpp"
+#include "vrca/shaders.hpp"
+#include "vrca/unity_yaml.hpp"
+#include <array>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <set>
+#include <sstream>
+
+namespace {
+using vrca::Value;
+using vrca::ValueKind;
+void check(bool condition, std::string_view message) {
+    if (!condition) {
+        throw vrca::Error(std::string(message));
+    }
+}
+void reject(const std::function<void()>& operation) {
+    bool rejected = false;
+    try {
+        operation();
+    } catch (const vrca::Error&) {
+        rejected = true;
+    }
+    check(rejected, "invalid recovery input was accepted");
+}
+struct Fixture {
+    std::deque<vrca::Node> nodes;
+    std::array<std::uint8_t, 1> booleans{1};
+    Value value(std::string name, ValueKind kind, std::vector<Value> children = {}) {
+        vrca::Node node;
+        node.name = std::move(name);
+        nodes.push_back(std::move(node));
+        Value result;
+        result.node = &nodes.back();
+        result.kind = kind;
+        result.children = std::move(children);
+        return result;
+    }
+    Value object(std::string name, std::vector<Value> children) {
+        return value(std::move(name), ValueKind::structure, std::move(children));
+    }
+    Value array(std::string name, std::vector<Value> children = {}) {
+        return value(std::move(name), ValueKind::array, std::move(children));
+    }
+    Value integer(std::string name, std::uint32_t bits) {
+        auto result = value(std::move(name), ValueKind::integer);
+        result.bits = bits;
+        result.width = 4;
+        result.unsigned_integer = true;
+        return result;
+    }
+    Value real(std::string name, float number) {
+        auto result = value(std::move(name), ValueKind::floating);
+        result.bits = std::bit_cast<std::uint32_t>(number);
+        result.width = 4;
+        return result;
+    }
+    Value text(std::string name, std::string text) {
+        auto result = value(std::move(name), ValueKind::string);
+        result.text = std::move(text);
+        return result;
+    }
+    Value pointer(std::string name, std::uint32_t id) {
+        auto result = object(std::move(name), {integer("m_FileID", 0), integer("m_PathID", id)});
+        nodes.back().type = "PPtr<Object>";
+        return result;
+    }
+    Value selector(bool entry, unsigned destination) {
+        return object("data", {integer("m_IsEntry", entry),
+                               integer("m_FullPathID", vrca::unity_crc32("Layer")),
+                               array("m_TransitionConstantArray",
+                                     {object("data", {integer("m_Destination", destination),
+                                                      array("m_ConditionConstantArray")})})});
+    }
+    vrca::Asset clip(bool streamed) {
+        std::vector<Value> words;
+        const auto word = [&](std::uint32_t bits) { words.push_back(integer("data", bits)); };
+        const auto float_word = [&](float value) { word(std::bit_cast<std::uint32_t>(value)); };
+        if (streamed) {
+            float_word(0);
+            word(1);
+            word(0);
+            for (const auto value : {1.0f, 2.0f, 3.0f, 4.0f}) {
+                float_word(value);
+            }
+            float_word(1);
+            word(1);
+            word(0);
+            for (const auto value : {0.0f, 0.0f, 0.0f, 10.0f}) {
+                float_word(value);
+            }
+        }
+        float_word(std::numeric_limits<float>::infinity());
+        word(0);
+        auto script = object("script", {integer("m_FileID", 0), integer("m_PathID", 0)});
+        nodes.back().type = "PPtr<MonoScript>";
+        vrca::Asset result;
+        result.class_id = 74;
+        result.value = object(
+            "Base",
+            {object(
+                 "m_MuscleClip",
+                 {real("m_StartTime", 0), real("m_StopTime", 1),
+                  object("m_Clip",
+                         {object("data",
+                                 {object("m_StreamedClip", {integer("curveCount", streamed ? 1 : 0),
+                                                            array("data", words)}),
+                                  object("m_DenseClip",
+                                         {integer("m_FrameCount", 0), integer("m_CurveCount", 0),
+                                          real("m_SampleRate", 60), real("m_BeginTime", 0),
+                                          array("m_SampleArray")}),
+                                  object("m_ConstantClip",
+                                         {array("data", streamed ? std::vector<Value>{}
+                                                                 : std::vector<Value>{real(
+                                                                       "data", 0.75f)})})})})}),
+             object("m_ClipBindingConstant",
+                    {array("genericBindings",
+                           {object("data", {integer("path", 0),
+                                            integer("attribute", vrca::unity_crc32("Speed")),
+                                            integer("typeID", 95), integer("customType", 0),
+                                            integer("isPPtrCurve", 0), integer("isIntCurve", 0),
+                                            script})})})});
+        return result;
+    }
+    vrca::Asset controller() {
+        auto bools = value("m_BoolValues", ValueKind::bytes);
+        bools.bytes = booleans;
+        auto no_motion = integer("data", 0xffffffff);
+        no_motion.bits = std::uint64_t(-1);
+        no_motion.unsigned_integer = false;
+        auto state = object(
+            "data",
+            {array("m_TransitionConstantArray"),
+             array("m_BlendTreeConstantIndexArray", {no_motion}), array("m_BlendTreeConstantArray"),
+             integer("m_NameID", vrca::unity_crc32("Idle")),
+             integer("m_FullPathID", vrca::unity_crc32("Layer.Idle")), integer("m_TagID", 0),
+             integer("m_SpeedParamID", 0), integer("m_MirrorParamID", 0),
+             integer("m_CycleOffsetParamID", 0), integer("m_TimeParamID", 0), real("m_Speed", 1),
+             real("m_CycleOffset", 0), integer("m_IKOnFeet", 0), integer("m_WriteDefaultValues", 1),
+             integer("m_Mirror", 0)});
+        auto machine = object(
+            "data",
+            {array("m_StateConstantArray", {state}), array("m_AnyStateTransitionConstantArray"),
+             array("m_SelectorStateConstantArray", {selector(true, 0), selector(false, 30000)}),
+             integer("m_SynchronizedLayerCount", 1)});
+        auto layer = object(
+            "data",
+            {integer("m_StateMachineIndex", 0), integer("m_StateMachineSynchronizedLayerIndex", 0),
+             object("m_BodyMask", {integer("word0", 0xffffffff), integer("word1", 0xffffffff),
+                                   integer("word2", 0x7ffff)}),
+             object("m_SkeletonMask", {array("m_Data")}),
+             integer("m_Binding", vrca::unity_crc32("Layer")),
+             integer("(int&)m_LayerBlendingMode", 0), real("m_DefaultWeight", 1),
+             integer("m_IKPass", 0), integer("m_SyncedLayerAffectsTiming", 0)});
+        auto parameter = [&](std::string_view name, unsigned type) {
+            return object("data", {integer("m_ID", vrca::unity_crc32(name)),
+                                   integer("m_Type", type), integer("m_Index", 0)});
+        };
+        std::vector<Value> names;
+        for (const auto* name : {"", "Layer", "Layer.Idle", "Idle", "Speed", "Flag"}) {
+            names.push_back(
+                object("data", {integer("first", vrca::unity_crc32(name)), text("second", name)}));
+        }
+        vrca::Asset result;
+        result.class_id = 91;
+        result.object.path_id = 9100000;
+        result.name = "Controlled";
+        result.value = object(
+            "Base",
+            {array("m_TOS", names),
+             object("m_Controller",
+                    {array("m_LayerArray", {layer}), array("m_StateMachineArray", {machine}),
+                     object("m_Values",
+                            {array("m_ValueArray", {parameter("Speed", 1), parameter("Flag", 4)})}),
+                     object("m_DefaultValues", {array("m_FloatValues", {real("data", 0.75f)}),
+                                                array("m_IntValues"), bools})}),
+             array("m_AnimationClips"), array("m_StateMachineBehaviours"),
+             integer("m_MultiThreadedStateMachine", 1),
+             object("m_StateMachineBehaviourVectorDescription",
+                    {array("m_StateMachineBehaviourRanges"),
+                     array("m_StateMachineBehaviourIndices")})});
+        return result;
+    }
+};
+Value& member(Value& value, std::string_view name) {
+    for (auto& child : value.children) {
+        if (child.node->name == name) {
+            return child;
+        }
+    }
+    throw vrca::Error("test fixture field missing");
+}
+void test_controller() {
+    Fixture fixture;
+    const auto asset = fixture.controller();
+    const auto reference = [](vrca::PPtr) -> std::string {
+        throw vrca::Error("unexpected reference");
+    };
+    const auto result = vrca::recover_controller(asset, reference);
+    check(result.layers == 1 && result.states == 1 && result.blend_trees == 0,
+          "controller graph counts");
+    check(result.yaml.find("m_DefaultFloat: 0.75") != std::string::npos, "parameter float default");
+    check(result.yaml.find("m_DefaultBool: 1") != std::string::npos, "parameter boolean default");
+    auto changed = asset;
+    auto& runtime = member(*changed.value, "m_Controller");
+    auto& layer = member(runtime, "m_LayerArray").children.front();
+    member(layer, "m_StateMachineIndex").bits = 9;
+    reject([&] { (void)vrca::recover_controller(changed, reference); });
+    changed = asset;
+    auto& machines = member(member(*changed.value, "m_Controller"), "m_StateMachineArray");
+    auto& selectors = member(machines.children.front(), "m_SelectorStateConstantArray");
+    member(selectors.children.front(), "m_IsEntry").bits = 0;
+    reject([&] { (void)vrca::recover_controller(changed, reference); });
+    changed = asset;
+    auto& changed_layer =
+        member(member(*changed.value, "m_Controller"), "m_LayerArray").children.front();
+    member(member(changed_layer, "m_BodyMask"), "word0").bits = 2;
+    reject([&] { (void)vrca::recover_controller(changed, reference); });
+    changed = asset;
+    auto& values =
+        member(member(member(*changed.value, "m_Controller"), "m_Values"), "m_ValueArray");
+    member(values.children.front(), "m_Index").bits = 100;
+    reject([&] { (void)vrca::recover_controller(changed, reference); });
+    changed = asset;
+    member(member(*changed.value, "m_TOS").children.front(), "second").text = "changed";
+    reject([&] { (void)vrca::recover_controller(changed, reference); });
+}
+void test_float_preservation() {
+    std::uint32_t state = 0x1267abcd;
+    for (unsigned i = 0; i < 10000; ++i) {
+        state = state * 1664525U + 1013904223U;
+        const float value = std::bit_cast<float>(state);
+        if (!std::isfinite(value)) {
+            continue;
+        }
+        const auto text = vrca::unity_float(value);
+        char* end = nullptr;
+        const auto parsed = std::strtof(text.c_str(), &end);
+        check(end == text.data() + text.size() && std::bit_cast<std::uint32_t>(parsed) == state,
+              "float bit preservation");
+    }
+    check(vrca::unity_float(-0.0f) == "-0", "negative zero preservation");
+    check(vrca::unity_float(std::numeric_limits<float>::infinity()) == "Infinity",
+          "Unity infinity syntax");
+    reject([] { (void)vrca::unity_float(std::numeric_limits<float>::quiet_NaN()); });
+    reject([] { (void)vrca::unity_float(0, 2); });
+}
+void test_unity_maps() {
+    std::vector<vrca::Node> schema(6);
+    constexpr std::string_view types[] = {"map", "Array", "int", "pair", "UInt32", "string"};
+    constexpr std::string_view names[] = {"m_Table", "Array", "size", "data", "first", "second"};
+    for (std::size_t i = 0; i < schema.size(); ++i) {
+        schema[i].type = types[i];
+        schema[i].name = names[i];
+        schema[i].end = i == 2 ? 3 : i == 4 ? 5 : 6;
+    }
+    schema[1].type_flags = 1;
+    vrca::Value key{.node = &schema[4],
+                    .kind = vrca::ValueKind::integer,
+                    .bits = 0xffffffffu,
+                    .unsigned_integer = true,
+                    .width = 4};
+    vrca::Value mapped{.node = &schema[5], .kind = vrca::ValueKind::string, .text = "first"};
+    vrca::Value pair{.node = &schema[3], .children = {key, mapped}};
+    vrca::Value array{.node = &schema[1], .kind = vrca::ValueKind::array, .children = {pair, pair}};
+    array.children[1].children[0].bits = 7;
+    array.children[1].children[1].text = "second";
+    vrca::Value table{.node = &schema[0], .children = {array}};
+    const vrca::UnityYamlValueWriter write_value =
+        [](std::ostream& output, const vrca::Value& value, std::size_t indent) {
+            check(indent == 4, "map value callback retains nesting depth");
+            output << ' ';
+            if (value.kind == vrca::ValueKind::string) {
+                output << vrca::json_string(value.text);
+            } else {
+                output << vrca::unity_float(value.bits, value.width);
+            }
+            output << '\n';
+        };
+    std::ostringstream numeric;
+    vrca::write_unity_map(numeric, table, schema, 2, write_value);
+    check(numeric.str() == "\n    4294967295: \"first\"\n    7: \"second\"\n",
+          "numeric Unity maps retain unsigned keys and source entry order");
+    table.children[0].children[1].children[0].bits = 0xffffffffu;
+    std::ostringstream duplicate;
+    reject([&] { vrca::write_unity_map(duplicate, table, schema, 2, write_value); });
+    check(duplicate.str().empty(), "duplicate numeric map keys fail before output");
+    schema[4].type = "string";
+    schema[5].type = "float";
+    for (auto& entry : table.children[0].children) {
+        entry.children[0].kind = vrca::ValueKind::string;
+        entry.children[0].text = "key: false";
+        entry.children[1].kind = vrca::ValueKind::floating;
+        entry.children[1].width = 4;
+        entry.children[1].bits = std::bit_cast<std::uint32_t>(0.375f);
+    }
+    std::ostringstream strings;
+    vrca::write_unity_map(strings, table, schema, 2, write_value);
+    check(strings.str() == "\n  - \"key: false\": 0.375\n  - \"key: false\": 0.375\n",
+          "string Unity maps use singleton mappings and retain duplicate entries");
+    const auto valid_end = schema[4].end;
+    schema[4].end = schema.size();
+    reject([&] { vrca::write_unity_map(strings, table, schema, 2, write_value); });
+    schema[4].end = valid_end;
+    auto other_schema = schema;
+    reject([&] { vrca::write_unity_map(strings, table, other_schema, 2, write_value); });
+    auto malformed = table;
+    malformed.children[0].children[0].children[0].node = nullptr;
+    reject([&] { vrca::write_unity_map(strings, malformed, schema, 2, write_value); });
+    malformed.children[0].children[0].children.pop_back();
+    reject([&] { vrca::write_unity_map(strings, malformed, schema, 2, write_value); });
+    table.children[0].children.clear();
+    std::ostringstream empty_string;
+    vrca::write_unity_map(empty_string, table, schema, 2, write_value);
+    check(empty_string.str() == " []\n", "empty string map retains its sequence form");
+    schema[4].type = "UInt32";
+    std::ostringstream empty_numeric;
+    vrca::write_unity_map(empty_numeric, table, schema, 2, write_value);
+    check(empty_numeric.str() == " {}\n", "empty numeric map retains its mapping form");
+}
+
+void test_animation_aliases() {
+    check(vrca::unity_crc32("123456789") == 0xcbf43926U, "standard CRC32 check vector");
+    check(vrca::unity_crc32_alias(314931956U) == "__VRCA_HASH_ALIAS_pyLg8I",
+          "controlled native transform alias is reproduced");
+    check(vrca::unity_crc32_alias(4051092426U) == "__VRCA_HASH_ALIAS_MPuaAC",
+          "controlled native blend-shape alias is reproduced");
+    std::mt19937 random(2022);
+    for (unsigned i = 0; i < 34; ++i) {
+        const auto hash = i == 0 ? 0U : i == 1 ? 0xffffffffU : static_cast<std::uint32_t>(random());
+        const auto alias = vrca::unity_crc32_alias(hash);
+        check(alias.starts_with("__VRCA_HASH_ALIAS_") && alias.size() < 64,
+              "generated alias is recognizable and bounded");
+        check(alias.find_first_not_of(
+                  "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") ==
+                  std::string::npos,
+              "generated alias is printable and has no path separator or NUL");
+        check(vrca::unity_crc32(alias) == hash && vrca::unity_crc32_alias(hash) == alias,
+              "alias preserves its requested hash deterministically");
+    }
+
+    Fixture fixture;
+    auto clip = fixture.clip(false);
+    auto& binding =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children.front();
+    vrca::AnimationNames names;
+    names.paths.emplace(0, "");
+    names.properties.emplace(vrca::unity_crc32("Speed"), "Speed");
+    member(binding, "path").bits = 314931956U;
+    auto recovered = vrca::recover_animation(clip, names);
+    check(recovered.curves.size() == 1 && recovered.aliases.size() == 1 &&
+              recovered.issues.size() == 1,
+          "missing path keeps its curve and explicit original-name issue");
+    check(recovered.curves[0].path == "__VRCA_HASH_ALIAS_pyLg8I" &&
+              recovered.aliases[0].kind == vrca::AnimationAliasKind::transform_path &&
+              recovered.aliases[0].source_hash == 314931956U &&
+              recovered.aliases[0].generated_name == recovered.curves[0].path &&
+              recovered.curves[0].channels[0][0].value == 0.75f,
+          "path alias provenance and recovered channel value are retained");
+    names.paths.emplace(314931956U, "RecoveryTarget");
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.curves[0].path == "RecoveryTarget" && recovered.aliases.empty() &&
+              recovered.issues.empty(),
+          "available original paths take precedence over generated aliases");
+
+    member(binding, "typeID").bits = 137;
+    member(binding, "customType").bits = 20;
+    member(binding, "attribute").bits = 4051092426U;
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.curves.size() == 1 && recovered.aliases.size() == 1 &&
+              recovered.issues.size() == 1 &&
+              recovered.curves[0].attribute == "blendShape.__VRCA_HASH_ALIAS_MPuaAC" &&
+              recovered.aliases[0].kind == vrca::AnimationAliasKind::blend_shape &&
+              recovered.aliases[0].source_hash == 4051092426U,
+          "missing blend-shape name retains the exact source hash and explicit provenance");
+    names.blend_shapes.emplace(4051092426U, "ControlledSmile");
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.curves[0].attribute == "blendShape.ControlledSmile" &&
+              recovered.aliases.empty() && recovered.issues.empty(),
+          "available original blend-shape names take precedence over generated aliases");
+
+    names.blend_shapes.clear();
+    auto second = binding;
+    member(second, "path").bits = vrca::unity_crc32("Other");
+    names.paths.emplace(vrca::unity_crc32("Other"), "Other");
+    member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings")
+        .children.push_back(second);
+    auto& constants =
+        member(member(member(member(member(*clip.value, "m_MuscleClip"), "m_Clip"), "data"),
+                      "m_ConstantClip"),
+               "data")
+            .children;
+    auto value = constants.front();
+    value.bits = std::bit_cast<std::uint32_t>(0.5f);
+    constants.push_back(value);
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.curves.size() == 2 && recovered.aliases.size() == 1 &&
+              recovered.issues.size() == 1 && recovered.curves[1].path == "Other" &&
+              recovered.curves[1].channels[0][0].value == 0.5f,
+          "repeated missing names share provenance while retaining both bindings and values");
+
+    clip = fixture.clip(false);
+    auto& unsupported =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children.front();
+    member(unsupported, "path").bits = 123U;
+    names.properties.clear();
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.curves.empty() && recovered.aliases.empty() && recovered.issues.size() == 1,
+          "a later unsupported property does not publish an unused path alias");
+}
+
+void test_animation() {
+    Fixture fixture;
+    vrca::AnimationNames names;
+    names.paths.emplace(0, "");
+    names.properties.emplace(vrca::unity_crc32("Speed"), "Speed");
+    auto clip = fixture.clip(false);
+    auto recovered = vrca::recover_animation(clip, names);
+    check(recovered.issues.empty() && recovered.curves.size() == 1, "constant binding recovery");
+    const auto& constants = recovered.curves.front().channels.front();
+    check(constants.size() == 2 && constants[0].value == 0.75f && constants[1].time == 1,
+          "constant channel value and extent");
+    auto& empty_dense = member(
+        member(member(member(*clip.value, "m_MuscleClip"), "m_Clip"), "data"), "m_DenseClip");
+    member(empty_dense, "m_FrameCount").bits = 600000001;
+    check(vrca::recover_animation(clip, names).curves.size() == 1,
+          "large frame extent with zero dense channels does not allocate samples");
+    clip = fixture.clip(true);
+    recovered = vrca::recover_animation(clip, names);
+    const auto& keys = recovered.curves.front().channels.front();
+    check(keys.size() == 2 && keys[0].value == 4 && keys[0].out_slope == 3 && keys[1].value == 10 &&
+              keys[1].in_slope == 10,
+          "cubic polynomial tangent recovery");
+    const auto midpoint = 0.5f * keys[0].value + 0.125f * keys[0].out_slope + 0.5f * keys[1].value -
+                          0.125f * keys[1].in_slope;
+    check(midpoint == 6.125f, "Hermite curve reproduces native polynomial sample");
+    auto native_clip = fixture.clip(true);
+    auto& native_words =
+        member(member(member(member(member(*native_clip.value, "m_MuscleClip"), "m_Clip"), "data"),
+                      "m_StreamedClip"),
+               "data");
+    native_words.children[0].bits = std::bit_cast<std::uint32_t>(1.0f);
+    native_words.children[3].bits = 3334688761u;
+    native_words.children[4].bits = 1172987898u;
+    native_words.children[5].bits = 0;
+    native_words.children[6].bits = 0;
+    native_words.children[7].bits = std::bit_cast<std::uint32_t>(1.2f);
+    native_words.children[13].bits = std::bit_cast<std::uint32_t>(100.0f);
+    member(member(*native_clip.value, "m_MuscleClip"), "m_StopTime").bits =
+        std::bit_cast<std::uint32_t>(2.0f);
+    recovered = vrca::recover_animation(native_clip, names);
+    check(std::bit_cast<std::uint32_t>(recovered.curves.front().channels.front()[1].in_slope) == 0,
+          "native cache inversion preserves exact linked zero tangent");
+    ++native_words.children[3].bits;
+    recovered = vrca::recover_animation(native_clip, names);
+    check(recovered.curves.front().channels.front()[1].in_slope != 0,
+          "nearby unmatched polynomial does not acquire a guessed zero tangent");
+    native_words.children[3].bits = 3300417529u;
+    native_words.children[4].bits = 1138163706u;
+    native_words.children[5].bits = std::bit_cast<std::uint32_t>(3.0f);
+    native_words.children[6].bits = std::bit_cast<std::uint32_t>(4.0f);
+    native_words.children[12].bits = std::bit_cast<std::uint32_t>(-2.0f);
+    native_words.children[13].bits = std::bit_cast<std::uint32_t>(10.0f);
+    recovered = vrca::recover_animation(native_clip, names);
+    check(recovered.curves.front().channels.front()[1].in_slope == -2,
+          "native cache inversion retains sequential coefficient scaling");
+    auto& stream = member(member(member(member(*clip.value, "m_MuscleClip"), "m_Clip"), "data"),
+                          "m_StreamedClip");
+    member(stream, "data").children.pop_back();
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+    clip = fixture.clip(true);
+    auto& changed_stream = member(
+        member(member(member(*clip.value, "m_MuscleClip"), "m_Clip"), "data"), "m_StreamedClip");
+    member(changed_stream, "data").children[2].bits = 8;
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+    clip = fixture.clip(false);
+    member(member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children.front(),
+           "isIntCurve")
+        .bits = 1;
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+    clip = fixture.clip(false);
+    member(member(*clip.value, "m_MuscleClip"), "m_StopTime").bits =
+        std::bit_cast<std::uint32_t>(-1.0f);
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+    names.properties.clear();
+    recovered = vrca::recover_animation(fixture.clip(false), names);
+    check(recovered.curves.empty() && recovered.issues.size() == 1,
+          "unresolved binding remains explicit");
+}
+void test_controller_comparison() {
+    Fixture fixture;
+    auto controller = fixture.controller();
+    member(*controller.value, "m_StateMachineBehaviours").children = {fixture.pointer("data", 1),
+                                                                      fixture.pointer("data", 2)};
+    auto& description = member(*controller.value, "m_StateMachineBehaviourVectorDescription");
+    member(description, "m_StateMachineBehaviourRanges").children = {fixture.object(
+        "data",
+        {fixture.object("first", {fixture.integer("m_StateID", vrca::unity_crc32("Layer.Idle")),
+                                  fixture.integer("m_LayerIndex", 0)}),
+         fixture.object("second",
+                        {fixture.integer("m_StartIndex", 0), fixture.integer("m_Count", 2)})})};
+    member(description, "m_StateMachineBehaviourIndices").children = {fixture.integer("data", 0),
+                                                                      fixture.integer("data", 1)};
+    vrca::Asset first;
+    first.class_id = 114;
+    first.object.path_id = 1;
+    first.name = "First";
+    vrca::Asset second = first;
+    second.object.path_id = 2;
+    second.name = "Second";
+    vrca::Inventory source;
+    source.files.resize(1);
+    source.files.front().assets = {controller, first, second};
+    controller.object.path_id = 42;
+    controller.container_paths = {
+        "Assets/Recovered/AnimatorController/Controlled_9100000.controller"};
+    member(*controller.value, "m_StateMachineBehaviours").children = {fixture.pointer("data", 20),
+                                                                      fixture.pointer("data", 10)};
+    auto& rebuilt_indices =
+        member(member(*controller.value, "m_StateMachineBehaviourVectorDescription"),
+               "m_StateMachineBehaviourIndices");
+    rebuilt_indices.children = {fixture.integer("data", 1), fixture.integer("data", 0)};
+    first.object.path_id = 10;
+    first.container_paths = {"Assets/Recovered/MonoBehaviour/First_1.asset"};
+    second.object.path_id = 20;
+    second.container_paths = {"Assets/Recovered/MonoBehaviour/Second_2.asset"};
+    std::vector<vrca::Inventory> rebuilt(1);
+    rebuilt.front().files.resize(1);
+    rebuilt.front().files.front().assets = {controller, first, second};
+    std::ostringstream report;
+    check(!vrca::compare_controller_bundles(report, source, rebuilt),
+          "table reordering is reported as a field difference");
+    check(report.str().find("\"behaviour_assignments_equal\":true") != std::string::npos,
+          "reordered storage preserves the state's ordered behaviour references");
+    auto& changed = *rebuilt.front().files.front().assets.front().value;
+    member(member(changed, "m_StateMachineBehaviourVectorDescription"),
+           "m_StateMachineBehaviourIndices")
+        .children[1]
+        .bits = 1;
+    std::ostringstream negative;
+    check(!vrca::compare_controller_bundles(negative, source, rebuilt),
+          "changed behaviour must fail comparison");
+    check(negative.str().find("\"behaviour_assignments_equal\":false") != std::string::npos,
+          "changed behaviour assignment is detected");
+    rebuilt.front().files.front().assets.front().container_paths.clear();
+    reject([&] { (void)vrca::compare_controller_bundles(negative, source, rebuilt); });
+}
+struct TemporaryDirectory {
+    std::filesystem::path path;
+    TemporaryDirectory() {
+        std::random_device random;
+        for (unsigned i = 0; i < 100; ++i) {
+            path = std::filesystem::temp_directory_path() /
+                   ("vrca-publication-test-" + std::to_string(random()));
+            if (std::filesystem::create_directory(path)) {
+                return;
+            }
+        }
+        throw vrca::Error("cannot create test directory");
+    }
+    ~TemporaryDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+void test_mesh_cache_manifest() {
+    Fixture fixture;
+    TemporaryDirectory directory;
+    vrca::Asset mesh;
+    mesh.object.path_id = 42;
+    mesh.class_id = 43;
+    mesh.value = fixture.object(
+        "Mesh",
+        {fixture.array(
+            "m_BonesAABB",
+            {fixture.object(
+                "data",
+                {fixture.object("m_Min", {fixture.real("x", -0.0f), fixture.real("y", -1.0f),
+                                          fixture.real("z", -2.0f)}),
+                 fixture.object("m_Max", {fixture.real("x", 1.0f), fixture.real("y", 2.0f),
+                                          fixture.real("z", 3.0f)})})})});
+    vrca::Inventory inventory;
+    inventory.source_hash = std::string(64, 'a');
+    inventory.files.emplace_back();
+    inventory.files.back().assets.push_back(mesh);
+    const auto relative = "Assets/Recovered/Mesh/Controlled.asset";
+    std::filesystem::create_directories(directory.path / "Assets/Recovered/Mesh");
+    std::ofstream(directory.path / relative) << "controlled mesh source\n";
+    const std::vector<vrca::MeshCacheLocation> locations{{42, relative, std::string(32, 'b')}};
+    vrca::export_mesh_cache_support(inventory, directory.path, locations);
+    const auto bytes = vrca::read_file(directory.path / "Recovery/mesh-caches.json");
+    const std::string manifest(bytes.begin(), bytes.end());
+    check(manifest.find(
+              "\"bits\":[2147483648,3212836864,3221225472,1065353216,1073741824,1077936128]") !=
+                  std::string::npos &&
+              manifest.find(vrca::sha256(vrca::read_file(directory.path / relative))) !=
+                  std::string::npos,
+          "mesh cache manifest preserves every original float bit and binds the exported source");
+    auto invalid = inventory;
+    invalid.files[0].assets[0].value->children[0].children[0].children[0].children[0].width = 8;
+    reject([&] { vrca::export_mesh_cache_support(invalid, directory.path, locations); });
+    auto duplicate = locations;
+    duplicate.push_back(locations[0]);
+    reject([&] { vrca::export_mesh_cache_support(inventory, directory.path, duplicate); });
+}
+void test_prefab_root_names() {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        TemporaryDirectory directory;
+        Fixture fixture;
+        const auto source_path = directory.path / "source.bin";
+        std::ofstream(source_path, std::ios::binary) << "controlled prefab source";
+        vrca::Bundle bundle;
+        vrca::Inventory inventory;
+        inventory.source_hash = vrca::sha256(vrca::read_file(source_path));
+        vrca::AssetFile file;
+        file.member_path = "CAB-controlled";
+        file.file.schemas.resize(1);
+        const std::array<std::string, 2> names =
+            scenario == 0   ? std::array<std::string, 2>{"Original Avatar", "WorldOrigin"}
+            : scenario == 1 ? std::array<std::string, 2>{"Shared Root", "Shared Root"}
+                            : std::array<std::string, 2>{"../unsafe", "WorldOrigin"};
+        for (int index = 0; index < 2; ++index) {
+            vrca::Asset asset;
+            asset.class_id = 1;
+            asset.class_name = "GameObject";
+            asset.name = names[index];
+            asset.object.path_id = 10 + index;
+            asset.root_game_object = asset.object.path_id;
+            asset.object.type_index = 0;
+            if (index == 0) {
+                asset.container_paths.push_back("assets/avatar.prefab");
+            }
+            asset.value = fixture.object("Base", {fixture.text("m_Name", asset.name),
+                                                  fixture.integer("m_Tag", 0),
+                                                  fixture.integer("m_IsActive", 1)});
+            file.assets.push_back(std::move(asset));
+        }
+        inventory.files.push_back(std::move(file));
+        const auto project = directory.path / "project";
+        vrca::export_project(bundle, inventory, project, {}, {}, source_path);
+        std::vector<std::filesystem::path> prefabs;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(project)) {
+            if (entry.path().extension() == ".prefab") {
+                prefabs.push_back(entry.path());
+            }
+        }
+        check(prefabs.size() == 2 && prefabs[0].parent_path() != prefabs[1].parent_path(),
+              "separate root identities cannot collide when their names match");
+        if (scenario < 2) {
+            std::multiset<std::string> filenames;
+            for (const auto& path : prefabs) {
+                filenames.insert(path.stem().string());
+            }
+            check(filenames == std::multiset<std::string>(names.begin(), names.end()),
+                  "prefab filenames preserve container and auxiliary root names");
+        }
+        const auto report_bytes = vrca::read_file(project / "Recovery/conversion.json");
+        const std::string report(report_bytes.begin(), report_bytes.end());
+        check(report.find("\"prefabs\":[") != std::string::npos &&
+                  report.find("\"source_id\":10") != std::string::npos &&
+                  report.find("\"source_id\":11") != std::string::npos,
+              "conversion reports both source identities and generated prefab paths");
+        check((report.find("\"name_matches_filename\":false") != std::string::npos) ==
+                  (scenario == 2),
+              "nonportable root spelling is reported instead of claiming name preservation");
+    }
+}
+
+void test_project_shader_policy() {
+    TemporaryDirectory directory;
+    Fixture fixture;
+    const vrca::Bytes payload{0, 255, 10, 13, 34, 92, 66};
+    vrca::AssetFile file;
+    file.member_path = "CAB-controlled";
+    file.file.bytes = payload;
+    file.file.schemas.resize(1);
+    auto property = fixture.object(
+        "data", {fixture.text("m_Name", "_Amount"), fixture.text("m_Description", "Amount"),
+                 fixture.integer("m_Type", 3), fixture.integer("m_Flags", 16),
+                 fixture.array("m_Attributes", {fixture.text("data", "CustomDrawer(7)")}),
+                 fixture.real("m_DefValue[0]", -0.0f), fixture.real("m_DefValue[1]", -1.0f),
+                 fixture.real("m_DefValue[2]", 1.0f), fixture.real("m_DefValue[3]", 0.0f)});
+    vrca::Asset shader;
+    shader.class_id = 48;
+    shader.class_name = "Shader";
+    shader.object.path_id = -42;
+    shader.object.size = payload.size();
+    auto keyword_flags = fixture.value("m_KeywordFlags", ValueKind::bytes);
+    shader.value = fixture.object(
+        "Base",
+        {fixture.object("m_ParsedForm",
+                        {fixture.text("m_Name", "Controlled/Original"),
+                         fixture.object("m_PropInfo", {fixture.array("m_Props", {property})}),
+                         fixture.array("m_SubShaders"), fixture.array("m_KeywordNames"),
+                         keyword_flags, fixture.text("m_CustomEditorName", "Original.Editor"),
+                         fixture.text("m_FallbackName", "Original/Fallback"),
+                         fixture.text("hostile", "*/\nShader \"Injected\" {}\\")})});
+    const auto hash = vrca::sha256(payload);
+    check(vrca::compare_shader_properties(shader, shader).empty(),
+          "unchanged shader property metadata is exact");
+    auto changed_property = shader;
+    auto& changed_default = member(
+        member(member(member(*changed_property.value, "m_ParsedForm"), "m_PropInfo"), "m_Props")
+            .children.front(),
+        "m_DefValue[0]");
+    changed_default.bits = 0;
+    check(vrca::compare_shader_properties(shader, changed_property).size() == 1,
+          "shader property comparison detects a negative-zero bit change");
+    const std::string supplied =
+        "// licensed source\nShader \"Controlled/Original\" { Properties { "
+        "_Wrong (\"Wrong\", Float) = 7 }\nSubShader { Pass {\n"
+        "HLSLPROGRAM\nfloat4 unchanged() { return 1; }\nENDHLSL\n} } }";
+    const auto restored_properties = vrca::restore_shader_properties(supplied, shader);
+    check(restored_properties.find(
+              "[HDR] [CustomDrawer(7)] _Amount (\"Amount\", Range(-1,1)) = -0") !=
+                  std::string::npos &&
+              restored_properties.substr(restored_properties.find("\nSubShader")) ==
+                  supplied.substr(supplied.find("\nSubShader")) &&
+              restored_properties.starts_with("// licensed source\n"),
+          "property reconstruction preserves attributes, defaults, licensed prefix and shader "
+          "programs");
+    const auto identity_source = vrca::restore_shader_identity(
+        "// license\nShader \"Old/Quoted\\\"Name\" { Properties {}\nSubShader { Pass {} } }",
+        shader);
+    const auto identity = vrca::inspect_shader_source(identity_source);
+    check(identity && identity->name == "Controlled/Original" &&
+              identity_source.ends_with("\nSubShader { Pass {} } }") &&
+              identity_source.starts_with("// license\n"),
+          "identity restoration replaces the quoted token while preserving programs");
+    auto hostile_attribute = shader;
+    member(member(member(member(*hostile_attribute.value, "m_ParsedForm"), "m_PropInfo"), "m_Props")
+               .children.front(),
+           "m_Attributes")
+        .children.front()
+        .text = "Drawer] HLSLPROGRAM";
+    reject([&] { (void)vrca::restore_shader_properties(supplied, hostile_attribute); });
+    auto result = vrca::recover_project_shader(file, shader, hash);
+    check(!result.byte_exact &&
+              result.source.find("Shader \"Controlled/Original\" {") != std::string::npos,
+          "unverified shaders are named dummies");
+    check(result.source.find("[HDR] _Amount (\"Amount\", Range(-1,1)) = -0") != std::string::npos,
+          "dummy properties preserve flags, limits and negative zero defaults");
+    check(result.source.find("CustomDrawer(7)") != std::string::npos &&
+              result.source.find("Original.Editor") != std::string::npos &&
+              result.source.find("Original/Fallback") != std::string::npos &&
+              result.source.find("float32 bits=2147483648") != std::string::npos,
+          "dummy metadata retains custom settings and exact float bits");
+    check(result.source.find("\n// 00ff0a0d225c42\n") != std::string::npos &&
+              result.source.find("\nShader \"Injected\"") == std::string::npos,
+          "all original bytes survive while hostile comments cannot emit declarations");
+    auto small_limits = shader;
+    auto& small_property =
+        member(member(member(*small_limits.value, "m_ParsedForm"), "m_PropInfo"), "m_Props")
+            .children.front();
+    member(small_property, "m_DefValue[1]").bits = std::bit_cast<std::uint32_t>(0.0001f);
+    result = vrca::recover_project_shader(file, small_limits, hash);
+    check(result.source.find("Range(0.0001,1)") != std::string::npos,
+          "small ShaderLab range limits never use rejected exponent notation");
+    member(small_property, "m_DefValue[0]").bits = 1;
+    result = vrca::recover_project_shader(file, small_limits, hash);
+    const auto start =
+        result.source.find("Range(0.0001,1)) = ") + std::string_view("Range(0.0001,1)) = ").size();
+    const auto end = result.source.find('\n', start);
+    const auto tiny = result.source.substr(start, end - start);
+    check(tiny.find_first_of("eE") == std::string::npos &&
+              std::bit_cast<std::uint32_t>(std::strtof(tiny.c_str(), nullptr)) == 1,
+          "fixed property notation preserves subnormal float bits");
+    auto multiline = shader;
+    auto& multiline_property =
+        member(member(member(*multiline.value, "m_ParsedForm"), "m_PropInfo"), "m_Props")
+            .children.front();
+    member(multiline_property, "m_Description").text = "First\r\n\tSecond";
+    const std::string generated =
+        "Shader \"Control\" {\n    Properties\n    {\n        _Amount "
+        "(\"First\\r\\n\\tSecond\", Float) = 0\n    }\n    SubShader { Pass { HLSLPROGRAM\n"
+        "float4 unchanged() { return 1; }\nENDHLSL } }\n}";
+    const auto restored = vrca::restore_shaderlab_descriptions(generated, multiline);
+    check(restored.find("_Amount (\"First\r\n\tSecond\", Float)") != std::string::npos &&
+              restored.substr(restored.find("    SubShader")) ==
+                  generated.substr(generated.find("    SubShader")),
+          "description recovery preserves literal line endings and leaves HLSL unchanged");
+    result = vrca::recover_project_shader(file, multiline, hash);
+    check(result.source.find("_Amount (\"First\r\n\tSecond\", Range") != std::string::npos,
+          "dummy descriptions preserve literal line endings too");
+    check(vrca::shaderlab_string("a\"b\\c") == "\"a\\\"b\\\\c\"",
+          "quoted ShaderLab strings cannot escape their delimiters");
+    reject([&] { (void)vrca::shaderlab_string(std::string(1, '\0')); });
+    reject(
+        [&] { (void)vrca::restore_shaderlab_descriptions("missing property block", multiline); });
+    auto invalid = shader;
+    invalid.object.offset = payload.size();
+    reject([&] { (void)vrca::recover_project_shader(file, invalid, hash); });
+    auto hostile_property = shader;
+    auto& original_property =
+        member(member(member(*hostile_property.value, "m_ParsedForm"), "m_PropInfo"), "m_Props")
+            .children.front();
+    member(original_property, "m_Name").text = "_Bad) {} Shader \"Injected\"";
+    result = vrca::recover_project_shader(file, hostile_property, hash);
+    check(result.source.find("property name cannot be expressed") != std::string::npos &&
+              result.source.find("\n        _Bad") == std::string::npos,
+          "unsupported property identifiers stay in metadata");
+    vrca::ShaderBuildEvidence evidence;
+    result = vrca::recover_project_shader(file, shader, hash, &evidence);
+    check(!result.byte_exact && result.diagnostic.find("absent") != std::string::npos,
+          "incomplete compiler ledgers cannot promote any shader");
+
+    const auto source_path = directory.path / "source.bin";
+    std::ofstream source(source_path, std::ios::binary);
+    source.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+    source.close();
+    vrca::Inventory inventory;
+    inventory.source_hash = hash;
+    file.assets.push_back(shader);
+    inventory.files.push_back(file);
+    const auto project = directory.path / "project";
+    vrca::export_project({}, inventory, project, {}, {}, source_path);
+    const auto library_path = directory.path / "source-library";
+    std::filesystem::create_directory(library_path);
+    std::ofstream(library_path / "Main.shader")
+        << "Shader \"Controlled/Original\" { Properties {} SubShader {} }\n";
+    std::ofstream(library_path / "Main.shader.meta")
+        << "fileFormatVersion: 2\nguid: " << std::string(32, 'c') << '\n';
+    const auto migration = library_path / "Assets/lilToon/Editor/lilStartup.cs";
+    std::filesystem::create_directories(migration.parent_path());
+    std::ofstream(migration) << "internal static void MigrateMaterial(Material material)\r\n"
+                                "{\r\n    OriginalMigration(material);\r\n}\r\n";
+    const auto source_before = vrca::read_shader_input(library_path).source_hash;
+    const auto selected = vrca::install_shader_inputs(inventory, {library_path}, project);
+    check(selected.selections.size() == 1 && selected.selections[0].path_id == -42 &&
+              selected.selections[0].name == "Controlled/Original" &&
+              !selected.selections[0].requires_lock &&
+              selected.selections[0].asset_path == "Assets/ShaderInputs/Library0/Main.shader" &&
+              std::filesystem::exists(project / selected.selections[0].asset_path) &&
+              vrca::read_shader_input(library_path).source_hash == source_before &&
+              selected.provenance_json.find(source_before) != std::string::npos,
+          "source selection installs immutable candidates with content provenance");
+    const auto adapted_bytes = vrca::read_file(project / "Assets/lilToon/Editor/lilStartup.cs");
+    const std::string adapted(adapted_bytes.begin(), adapted_bytes.end());
+    check(
+        adapted.find("StartsWith(\"Assets/Recovered/\", System.StringComparison.Ordinal)") !=
+                std::string::npos &&
+            adapted.find("OriginalMigration(material);") != std::string::npos &&
+            selected.provenance_json.find(vrca::sha256(adapted_bytes)) != std::string::npos,
+        "known Editor migration preserves recovered materials without deleting normal migrations");
+    const auto adapted_library = directory.path / "adapted-library";
+    std::filesystem::create_directories(adapted_library / "Assets/lilToon/Editor");
+    std::filesystem::copy_file(library_path / "Main.shader", adapted_library / "Main.shader");
+    std::filesystem::copy_file(project / "Assets/lilToon/Editor/lilStartup.cs",
+                               adapted_library / "Assets/lilToon/Editor/lilStartup.cs");
+    const auto second_project = directory.path / "adapted-project";
+    (void)vrca::install_shader_inputs(inventory, {adapted_library}, second_project);
+    check(vrca::read_file(second_project / "Assets/lilToon/Editor/lilStartup.cs") == adapted_bytes,
+          "Editor migration adaptation is idempotent and preserves line endings");
+    std::ofstream(adapted_library / "Assets/lilToon/Editor/lilStartup.cs") << "UnknownMigration();";
+    reject([&] {
+        (void)vrca::install_shader_inputs(inventory, {adapted_library},
+                                          directory.path / "unknown-migration");
+    });
+    std::ofstream(library_path / "Ambiguous.shader")
+        << "Shader \"Controlled/Original\" { Properties {} SubShader {} }\n";
+    reject([&] {
+        (void)vrca::install_shader_inputs(inventory, {library_path},
+                                          directory.path / "ambiguous-project");
+    });
+    const auto shader_path = project / "Assets/Recovered/Shader/unnamed_-42.shader";
+    check(std::filesystem::exists(shader_path),
+          "project exports dummies through the ShaderImporter");
+    const auto meta_bytes = vrca::read_file(shader_path.string() + ".meta");
+    const auto report_bytes = vrca::read_file(project / "Recovery/shaders.json");
+    const std::string meta(meta_bytes.begin(), meta_bytes.end());
+    const std::string report(report_bytes.begin(), report_bytes.end());
+    check(meta.find("ShaderImporter:") != std::string::npos &&
+              meta.find(vrca::source_asset_guid(hash, file.member_path, -42)) !=
+                  std::string::npos &&
+              report.find("\"mode\":\"dummy\",\"byte_exact\":false") != std::string::npos &&
+              report.find("\"file_id\":4800000") != std::string::npos,
+          "dummy reports and imported shader identity retain provenance");
+    const auto emitted_bytes = vrca::read_file(shader_path);
+    check(report.find(vrca::sha256(emitted_bytes)) != std::string::npos &&
+              report.find("\"evidence_directory\":null") != std::string::npos &&
+              !std::filesystem::exists(project / "Recovery/ShaderEvidence"),
+          "unverified dummy exports report source hashes without inventing compiler evidence");
+
+    const auto replacement_library = directory.path / "replacement-library";
+    const auto replacement = replacement_library / "Assets/Recovered/Shader/unnamed_-42.shader";
+    std::filesystem::create_directories(replacement.parent_path());
+    std::ofstream(replacement) << "Shader \"Controlled/Original\" { Properties {} SubShader {} }\n";
+    std::ofstream(replacement.string() + ".meta")
+        << "fileFormatVersion: 2\nguid: " << std::string(32, 'd') << '\n';
+    const auto replaced = vrca::install_shader_inputs(inventory, {replacement_library}, project);
+    check(replaced.selections.size() == 1 &&
+              replaced.selections[0].asset_path == "Assets/Recovered/Shader/unnamed_-42.shader" &&
+              vrca::read_file(shader_path) == vrca::read_file(replacement) &&
+              vrca::read_file(shader_path.string() + ".meta") ==
+                  vrca::read_file(replacement.string() + ".meta"),
+          "supplied actual shader and metadata can replace an isolated generated dummy");
+    std::ofstream(replacement) << "Shader \"Controlled/Changed\" {}\n";
+    reject([&] { (void)vrca::install_shader_inputs(inventory, {replacement_library}, project); });
+
+    const auto ledger = directory.path / "recovery-evidence.tsv";
+    const auto write_ledger = [&](std::string_view text) { std::ofstream(ledger) << text; };
+    write_ledger("unrecognized\t1\n");
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, hash); });
+    const auto header = "vrca.shader-build-evidence\t1\nsource_sha256\t" + hash +
+                        "\nbundle_sha256\t" + hash + "\nshader\t" + std::string(32, 'a') + '\t' +
+                        hash + '\n';
+    const auto snapshot = directory.path / "Sources/Assets/Controlled";
+    std::filesystem::create_directories(snapshot);
+    const auto root_source = "Shader \"Controlled/Root\" { Properties {} SubShader {} }\n";
+    const auto root_meta = "fileFormatVersion: 2\nguid: " + std::string(32, 'c') + '\n';
+    const auto include = "float4 controlled;\n";
+    const auto text_hash = [](std::string_view text) {
+        return vrca::sha256(
+            vrca::ByteView(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    };
+    std::ofstream(snapshot / "Root.shader") << root_source;
+    std::ofstream(snapshot / "Root.shader.meta") << root_meta;
+    std::ofstream(snapshot / "Common.hlsl") << include;
+    const auto external_header =
+        "vrca.shader-build-evidence\t2\nsource_sha256\t" + hash + "\nbundle_sha256\t" + hash +
+        "\ncompiler\tcontrolled fixture\nshader\t" + std::string(32, 'a') + '\t' +
+        text_hash(root_source) + "\nexternal\t" + std::string(32, 'a') +
+        "\tAssets/Controlled/Root.shader\t" + std::string(32, 'c') +
+        "\nfile\tAssets/Controlled/Root.shader\t" + text_hash(root_source) +
+        "\nfile\tAssets/Controlled/Root.shader.meta\t" + text_hash(root_meta) +
+        "\nfile\tAssets/Controlled/Common.hlsl\t" + text_hash(include) + '\n';
+    write_ledger(external_header);
+    std::ofstream(snapshot / "Common.hlsl", std::ios::app) << "changed include";
+    try {
+        (void)vrca::read_shader_build_evidence(directory.path, hash);
+        check(false, "modified include accepted");
+    } catch (const vrca::Error& error) {
+        check(std::string_view(error.what()).find("source snapshot changed") !=
+                  std::string_view::npos,
+              "include changes invalidate source-bound evidence before bundle access");
+    }
+    std::ofstream(snapshot / "Common.hlsl") << include;
+    write_ledger(external_header + "file\t../outside.hlsl\t" + hash + '\n');
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, hash); });
+    write_ledger(external_header + "file\tAssets/Controlled/Common.hlsl\t" + text_hash(include) +
+                 '\n');
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, hash); });
+    std::ofstream(snapshot / "Extra.hlsl") << "unrecorded include";
+    write_ledger(external_header);
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, hash); });
+    write_ledger(header + "shader\t" + std::string(32, 'a') + '\t' + hash + '\n');
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, hash); });
+    write_ledger(header);
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, std::string(64, 'b')); });
+    std::ofstream(directory.path / "shaders") << "changed bundle";
+    reject([&] { (void)vrca::read_shader_build_evidence(directory.path, hash); });
+    reject([&] {
+        vrca::export_project({}, inventory, directory.path / "invalid", {}, {}, source_path,
+                             directory.path);
+    });
+    check(!std::filesystem::exists(directory.path / "invalid") &&
+              !std::filesystem::exists(directory.path / "invalid.staging"),
+          "stale compilation evidence cannot publish a project");
+}
+
+void test_publication() {
+    TemporaryDirectory directory;
+    const auto staging = directory.path / "staging";
+    const auto destination = directory.path / "destination";
+    std::filesystem::create_directory(staging);
+    std::ofstream(staging / "sentinel") << "original";
+    std::filesystem::create_directory(destination);
+    reject([&] { vrca::publish_directory(staging, destination); });
+    check(std::filesystem::exists(staging / "sentinel") && std::filesystem::is_empty(destination),
+          "existing empty destination must be preserved");
+    std::filesystem::remove(destination);
+    std::filesystem::create_directory_symlink(directory.path / "missing", destination);
+    reject([&] { vrca::publish_directory(staging, destination); });
+    check(std::filesystem::is_symlink(destination),
+          "dangling destination symlink must be preserved");
+    std::filesystem::remove(destination);
+    vrca::publish_directory(staging, destination);
+    check(!std::filesystem::exists(staging) && std::filesystem::exists(destination / "sentinel"),
+          "successful publication must preserve contents");
+    reject([&] { vrca::publish_directory(destination, directory.path / "nested/output"); });
+    const auto abandoned = directory.path / "abandoned";
+    {
+        vrca::StagedDirectory pending(abandoned);
+        std::ofstream(pending.path() / "partial") << "incomplete";
+        check(std::filesystem::exists(pending.path()), "staged output exists before publication");
+    }
+    check(!std::filesystem::exists(abandoned) &&
+              !std::filesystem::exists(abandoned.string() + ".staging"),
+          "abandoned output is cleaned without publishing");
+    const auto collision = directory.path / "collision.staging";
+    std::filesystem::create_directory(collision);
+    std::ofstream(collision / "user-file") << "preserve";
+    reject([&] { vrca::StagedDirectory pending(directory.path / "collision"); });
+    check(std::filesystem::exists(collision / "user-file"),
+          "preexisting staging data must be preserved");
+}
+void test_typeless_yaml() {
+    const vrca::Bytes payload{0, 255, 66};
+    std::ostringstream text;
+    vrca::write_unity_typeless(text, payload, 4);
+    check(text.str() == " 3\n    _typelessdata: 00ff42\n",
+          "TypelessData matches the native Unity count and sibling payload fields");
+    std::ostringstream empty;
+    vrca::write_unity_typeless(empty, {}, 2);
+    check(empty.str() == " 0\n  _typelessdata: \n", "empty native TypelessData is explicit");
+}
+void test_shader_variant_metadata() {
+    Fixture fixture;
+    static constexpr std::array<std::uint8_t, 2> flags{1, 2};
+    static constexpr std::array<std::uint8_t, 1> platforms{4};
+    auto keyword_flags = fixture.value("m_KeywordFlags", ValueKind::bytes);
+    keyword_flags.bytes = flags;
+    auto plane = fixture.value("m_Platforms", ValueKind::bytes);
+    plane.bytes = platforms;
+    auto requirements = fixture.integer("m_ShaderRequirements", 7);
+    requirements.width = 8;
+    requirements.bits |= std::uint64_t(1) << 44;
+    const auto variant =
+        fixture.object("data", {fixture.integer("m_BlobIndex", 3),
+                                fixture.integer("m_GpuProgramType", 17), requirements,
+                                fixture.array("m_KeywordIndices", {fixture.integer("data", 0),
+                                                                   fixture.integer("data", 1)})});
+    const auto program = [&](std::string name, bool populated) {
+        return fixture.object(
+            std::move(name),
+            {fixture.array("m_PlayerSubPrograms",
+                           {fixture.array("data"), fixture.array("data"), fixture.array("data"),
+                            fixture.array("data", populated ? std::vector<Value>{variant, variant}
+                                                            : std::vector<Value>{})}),
+             fixture.array(
+                 "m_ParameterBlobIndices",
+                 {fixture.array("data"), fixture.array("data"), fixture.array("data"),
+                  fixture.array("data", populated ? std::vector<Value>{fixture.integer("data", 4),
+                                                                       fixture.integer("data", 4)}
+                                                  : std::vector<Value>{})})});
+    };
+    vrca::Asset asset;
+    asset.class_id = 48;
+    asset.object.path_id = -42;
+    asset.value = fixture.object(
+        "Base",
+        {fixture.object(
+            "m_ParsedForm",
+            {fixture.text("m_Name", "Controlled/Shader"),
+             fixture.array("m_KeywordNames",
+                           {fixture.text("data", "Z"), fixture.text("data", "A")}),
+             keyword_flags,
+             fixture.array(
+                 "m_SubShaders",
+                 {fixture.object(
+                     "data",
+                     {fixture.array(
+                         "m_Passes",
+                         {fixture.object("data",
+                                         {plane, program("progVertex", true),
+                                          program("progFragment", false),
+                                          program("progGeometry", false),
+                                          program("progHull", false), program("progDomain", false),
+                                          program("progRayTracing", false)})})})})})});
+    const auto rows = vrca::shader_variant_metadata(asset);
+    check(rows.size() == 2 && rows[1].ordinal == 1 && rows[0].dxbc.empty(),
+          "variant rules retain duplicate original rows without claiming byte verification");
+    check(rows[0].key.keywords == std::vector<std::string>{"A", "Z"} &&
+              rows[0].keyword_flags == std::vector<std::uint8_t>{2, 1} &&
+              rows[0].requirements == requirements.bits && rows[0].parameter_blob_index == 4,
+          "keyword sorting preserves scope flags and full requirement bits");
+    vrca::Inventory inventory;
+    inventory.source_hash = std::string(64, 'a');
+    inventory.files.emplace_back();
+    inventory.files.back().member_path = "CAB-controlled";
+    inventory.files.back().assets.push_back(asset);
+    std::ostringstream output;
+    vrca::write_shader_variant_rules(output, inventory);
+    const auto guid = vrca::source_asset_guid(inventory.source_hash, "CAB-controlled", -42);
+    check(output.str().find(guid) != std::string::npos &&
+              output.str().find("\"ordinal\":1") != std::string::npos,
+          "filter rules use the actual exported asset GUID and preserve original row "
+          "ordinals");
+    auto invalid = asset;
+    auto& form = member(*invalid.value, "m_ParsedForm");
+    member(form, "m_KeywordFlags").bytes = {};
+    reject([&] { (void)vrca::shader_variant_metadata(invalid); });
+    invalid = asset;
+    member(member(*invalid.value, "m_ParsedForm"), "m_KeywordNames").children[1].text = "Z";
+    reject([&] { (void)vrca::shader_variant_metadata(invalid); });
+    invalid = asset;
+    auto& subshader = member(member(*invalid.value, "m_ParsedForm"), "m_SubShaders").children[0];
+    auto& pass = member(subshader, "m_Passes").children[0];
+    member(member(pass, "progVertex"), "m_ParameterBlobIndices").children[3].children.pop_back();
+    reject([&] { (void)vrca::shader_variant_metadata(invalid); });
+}
+
+void test_shader_byte_comparison() {
+    const vrca::Bytes bytes_a{0x44, 0x58, 0x42, 0x43, 0x01};
+    const vrca::Bytes bytes_b{0x44, 0x58, 0x42, 0x43, 0x02};
+    auto variant = [&](bool enabled) {
+        vrca::ShaderVariant row;
+        row.key.tier = 3;
+        row.blob_index = enabled ? 11 : 10;
+        row.parameter_blob_index = 7;
+        row.program_type = 15;
+        row.requirements = 0x8000000000000001ULL;
+        row.dxbc = enabled ? vrca::ByteView(bytes_b) : vrca::ByteView(bytes_a);
+        if (enabled) {
+            row.key.keywords = {"CUSTOM"};
+            row.keyword_flags = {6};
+        }
+        return row;
+    };
+    auto source = std::vector{variant(false), variant(true), variant(false)};
+    source.back().ordinal = 2;
+    auto rebuilt = std::vector{variant(true), variant(false)};
+    auto report = vrca::compare_shader_rows(source, rebuilt);
+    check(report.equal() && report.rows.size() == 3, "every original shader row is counted");
+    check(report.rows[0].rebuilt_index == 1 && report.rows[1].rebuilt_index == 0,
+          "shader keys survive rebuilt row reordering");
+    check(report.rows[2].source_alias_of == 0 && report.rows[2].reused_rebuilt_row &&
+              report.rows[2].rebuilt_index == 1,
+          "identical payload aliases retain explicit source row correspondence");
+    auto changed_source = source;
+    changed_source.back().parameter_blob_index = 8;
+    report = vrca::compare_shader_rows(changed_source, rebuilt);
+    check(!report.equal() && !report.rows[2].rebuilt_index,
+          "different parameter payloads cannot share a compiled shader row");
+    changed_source = source;
+    changed_source.back().dxbc = bytes_b;
+    report = vrca::compare_shader_rows(changed_source, rebuilt);
+    check(!report.equal() && !report.rows[2].source_alias_of,
+          "a claimed source blob identity cannot hide different bytes");
+    auto changed_rebuilt = rebuilt;
+    changed_rebuilt.front().requirements ^= 0x8000000000000000ULL;
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(!report.equal() && report.rows[1].bytes_equal && !report.rows[1].metadata_equal,
+          "all 64 requirement bits participate in shader comparison");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.front().keyword_flags[0] = 0;
+    check(!vrca::compare_shader_rows(source, changed_rebuilt).equal(),
+          "changed keyword scope fails shader metadata comparison");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.front().program_type = 16;
+    check(!vrca::compare_shader_rows(source, changed_rebuilt).equal(),
+          "changed GPU program type fails shader metadata comparison");
+    auto changed_bytes = bytes_a;
+    changed_bytes[0] ^= 1;
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.back().dxbc = changed_bytes;
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(!report.equal() && report.rows[0].first_difference == 0 &&
+              report.rows[2].first_difference == 0,
+          "a changed byte fails every corresponding source alias");
+    changed_bytes = bytes_a;
+    changed_bytes.push_back(0);
+    changed_rebuilt.back().dxbc = changed_bytes;
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(!report.equal() && report.rows[0].first_difference == bytes_a.size(),
+          "complete shader container lengths must agree");
+    report = vrca::compare_shader_rows(source, std::span(rebuilt).subspan(1));
+    check(!report.equal() && report.rows.size() == 3 && !report.rows[1].rebuilt_index,
+          "missing shader states remain in the comparison denominator");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.push_back(rebuilt.front());
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(!report.equal() && report.extra_rebuilt_rows == std::vector<std::size_t>{2},
+          "extra rebuilt shader rows cannot disappear through deduplication");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.front().key.stage = 1;
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(!report.equal() && !report.rows[1].rebuilt_index &&
+              report.extra_rebuilt_rows == std::vector<std::size_t>{0},
+          "stage identity prevents unrelated shader byte matches");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.front().key.keywords = {"CUSTOM", "CUSTOM"};
+    changed_rebuilt.front().keyword_flags = {6, 6};
+    reject([&] { (void)vrca::compare_shader_rows(source, changed_rebuilt); });
+
+    for (auto& row : source) {
+        row.parameters = bytes_a;
+        row.source_map = 0x80000001;
+        row.input_bindings = {{1, 2}, {3, 4}};
+    }
+    for (auto& row : rebuilt) {
+        row.parameters = bytes_a;
+        row.source_map = 0x80000001;
+        row.input_bindings = {{1, 2}, {3, 4}};
+    }
+    report = vrca::compare_shader_rows(source, rebuilt);
+    check(report.equal() && report.rows[0].parameter_bindings_equal &&
+              report.rows[2].parameter_bindings_equal,
+          "full parameter and input binding equality follows every source alias");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.back().parameters = bytes_b;
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(report.equal() && !report.rows[0].parameter_bindings_equal &&
+              !report.rows[2].parameter_bindings_equal,
+          "parameter differences remain independent of bytecode equality");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.back().source_map = 1;
+    check(!vrca::compare_shader_rows(source, changed_rebuilt).rows[0].parameter_bindings_equal,
+          "all source-map bits participate in binding comparison");
+    changed_rebuilt = rebuilt;
+    std::swap(changed_rebuilt.back().input_bindings[0], changed_rebuilt.back().input_bindings[1]);
+    check(!vrca::compare_shader_rows(source, changed_rebuilt).rows[0].parameter_bindings_equal,
+          "ordered input channels cannot be treated as a set");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.back().input_bindings[1][1] ^= 1;
+    check(!vrca::compare_shader_rows(source, changed_rebuilt).rows[0].parameter_bindings_equal,
+          "input components participate in binding comparison");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.back().source_map.reset();
+    check(!vrca::compare_shader_rows(source, changed_rebuilt).rows[0].parameter_bindings_equal,
+          "unread input bindings do not establish equality");
+    changed_rebuilt = rebuilt;
+    changed_rebuilt.back().binding_error = "unsupported parameter layout";
+    report = vrca::compare_shader_rows(source, changed_rebuilt);
+    check(report.equal() && report.rows.size() == 3 && !report.rows[0].parameter_bindings_equal,
+          "unverified bindings retain every independent bytecode comparison result");
+    changed_source = source;
+    changed_source.back().parameters = bytes_b;
+    report = vrca::compare_shader_rows(changed_source, rebuilt);
+    check(!report.rows[2].source_alias_of && !report.rows[2].rebuilt_index,
+          "a source parameter reference cannot conceal changed payload bytes");
+    changed_source = source;
+    changed_source.back().input_bindings[1][0] ^= 1;
+    check(!vrca::compare_shader_rows(changed_source, rebuilt).rows[2].source_alias_of,
+          "claimed source aliases require actual input-binding equality");
+}
+
+void test_shader_metadata_comparison() {
+    Fixture fixture;
+    std::vector<Value> state;
+    for (const auto name :
+         {"m_Name",        "rtBlend0",        "rtBlend1",         "rtBlend2",   "rtBlend3",
+          "rtBlend4",      "rtBlend5",        "rtBlend6",         "rtBlend7",   "rtSeparateBlend",
+          "zClip",         "zTest",           "zWrite",           "culling",    "conservative",
+          "offsetFactor",  "offsetUnits",     "alphaToMask",      "stencilOp",  "stencilOpFront",
+          "stencilOpBack", "stencilReadMask", "stencilWriteMask", "stencilRef", "fogStart",
+          "fogEnd",        "fogDensity",      "fogColor",         "fogMode",    "gpuProgramID",
+          "m_Tags",        "m_LOD",           "lighting"}) {
+        if (std::string_view(name) == "zWrite") {
+            state.push_back(fixture.object(
+                name, {fixture.real("val", -0.0f), fixture.text("name", "_WriteDepth")}));
+        } else {
+            state.push_back(fixture.integer(name, 0));
+        }
+    }
+    const auto common = fixture.object(
+        "m_CommonParameters",
+        {fixture.array("m_VectorParams"), fixture.array("m_MatrixParams"),
+         fixture.array("m_TextureParams"), fixture.array("m_BufferParams"),
+         fixture.array(
+             "m_ConstantBuffers",
+             {fixture.object(
+                 "data",
+                 {fixture.integer("m_NameIndex", 0), fixture.integer("m_Size", 16),
+                  fixture.array("m_VectorParams",
+                                {fixture.object("data", {fixture.integer("m_NameIndex", 1),
+                                                         fixture.integer("m_Index", 0),
+                                                         fixture.integer("m_Dim", 4)})})})}),
+         fixture.array("m_ConstantBufferBindings"), fixture.array("m_UAVParams"),
+         fixture.array("m_Samplers")});
+    auto pass = fixture.object(
+        "data",
+        {fixture.object("m_State", state),
+         fixture.array("m_NameIndices", {fixture.object("data", {fixture.text("first", "Constants"),
+                                                                 fixture.integer("second", 0)}),
+                                         fixture.object("data", {fixture.text("first", "Tint"),
+                                                                 fixture.integer("second", 1)})}),
+         fixture.integer("m_Type", 0), fixture.integer("m_ProgramMask", 6),
+         fixture.integer("m_HasInstancingVariant", 1),
+         fixture.integer("m_HasProceduralInstancingVariant", 0), fixture.text("m_UseName", ""),
+         fixture.text("m_Name", ""), fixture.text("m_TextureName", ""), fixture.array("m_Tags")});
+    for (const auto stage : {"progVertex", "progFragment", "progGeometry", "progHull", "progDomain",
+                             "progRayTracing"}) {
+        pass.children.push_back(fixture.object(stage, {common}));
+    }
+    vrca::Asset source;
+    source.class_id = 48;
+    source.value = fixture.object(
+        "Base",
+        {fixture.object("m_ParsedForm",
+                        {fixture.array("m_SubShaders",
+                                       {fixture.object("data", {fixture.array("m_Passes", {pass}),
+                                                                fixture.array("m_Tags"),
+                                                                fixture.integer("m_LOD", 0)})})})});
+    const auto pass_value = [&](vrca::Asset& asset) -> Value& {
+        auto& subs = member(member(*asset.value, "m_ParsedForm"), "m_SubShaders");
+        return member(subs.children[0], "m_Passes").children[0];
+    };
+    auto rebuilt = source;
+    auto report = vrca::compare_shader_metadata(source, rebuilt);
+    check(report.compared_passes == 1 && report.compared_common_tables == 6 &&
+              report.render_state_differences.empty() &&
+              report.common_parameter_differences.empty(),
+          "all common stage tables and pass state are independently compared");
+    auto& candidate = pass_value(rebuilt);
+    member(member(candidate, "m_State"), "gpuProgramID").bits = 123;
+    auto& name_rows = member(candidate, "m_NameIndices").children;
+    member(name_rows[0], "second").bits = 10;
+    member(name_rows[1], "second").bits = 11;
+    std::swap(name_rows[0], name_rows[1]);
+    const auto rebase = [&](auto&& self, Value& value) -> void {
+        if (value.node->name == "m_NameIndex") {
+            value.bits += 10;
+        }
+        for (auto& child : value.children) {
+            self(self, child);
+        }
+    };
+    for (auto& child : candidate.children) {
+        if (child.node->name.starts_with("prog")) {
+            rebase(rebase, child);
+        }
+    }
+    report = vrca::compare_shader_metadata(source, rebuilt);
+    check(report.render_state_differences.empty() && report.common_parameter_differences.empty() &&
+              report.generated_program_id_differences.size() == 1 &&
+              report.generated_program_id_differences[0].rebuilt == 123,
+          "independent name-table relocation is resolved and generated IDs remain visible");
+    member(member(member(candidate, "m_State"), "zWrite"), "val").bits = 0;
+    report = vrca::compare_shader_metadata(source, rebuilt);
+    check(report.render_state_differences.size() == 1 &&
+              report.common_parameter_differences.empty(),
+          "negative-zero render-state bits cannot be normalized away");
+    auto changed = source;
+    member(member(member(pass_value(changed), "m_State"), "zWrite"), "name").text = "_OtherDepth";
+    check(!vrca::compare_shader_metadata(source, changed).render_state_differences.empty(),
+          "material property bindings are part of render state");
+    changed = source;
+    auto& table = member(member(pass_value(changed), "progGeometry"), "m_CommonParameters");
+    member(member(table, "m_ConstantBuffers").children[0], "m_Size").bits = 32;
+    check(vrca::compare_shader_metadata(source, changed).common_parameter_differences.size() == 1,
+          "inactive stage parameter layouts remain in the comparison");
+    changed = source;
+    auto& common_changed = member(member(pass_value(changed), "progVertex"), "m_CommonParameters");
+    member(member(common_changed, "m_ConstantBuffers").children[0], "m_NameIndex").bits = 999;
+    reject([&] { (void)vrca::compare_shader_metadata(source, changed); });
+    changed = source;
+    auto& duplicate = member(pass_value(changed), "m_NameIndices").children;
+    member(duplicate[1], "second").bits = 0;
+    reject([&] { (void)vrca::compare_shader_metadata(source, changed); });
+    changed = source;
+    member(member(pass_value(changed), "m_State"), "gpuProgramID").width = 8;
+    reject([&] { (void)vrca::compare_shader_metadata(source, changed); });
+    changed = source;
+    member(pass_value(changed), "m_State").children.pop_back();
+    reject([&] { (void)vrca::compare_shader_metadata(source, changed); });
+    auto nested_source = source;
+    member(member(pass_value(nested_source), "m_State"), "zWrite")
+        .children.push_back(fixture.integer("gpuProgramID", 5));
+    changed = nested_source;
+    member(member(member(pass_value(changed), "m_State"), "zWrite"), "gpuProgramID").bits = 6;
+    check(vrca::compare_shader_metadata(nested_source, changed).render_state_differences.size() ==
+              1,
+          "generated-ID exclusion cannot conceal a nested same-name state field");
+    changed = source;
+    auto& changed_names = member(pass_value(changed), "m_NameIndices").children;
+    member(changed_names[1], "first").text = "Constants";
+    reject([&] { (void)vrca::compare_shader_metadata(source, changed); });
+    changed = source;
+    auto& changed_common = member(member(pass_value(changed), "progVertex"), "m_CommonParameters");
+    changed_common.children.pop_back();
+    reject([&] { (void)vrca::compare_shader_metadata(source, changed); });
+    changed = source;
+    auto& subs = member(member(*changed.value, "m_ParsedForm"), "m_SubShaders");
+    member(subs.children[0], "m_Passes").children.clear();
+    report = vrca::compare_shader_metadata(source, changed);
+    check(!report.render_state_differences.empty() && !report.common_parameter_differences.empty(),
+          "missing passes fail both state and common-parameter coverage");
+}
+} // namespace
+int main() {
+    try {
+        test_controller();
+        test_float_preservation();
+        test_typeless_yaml();
+        test_unity_maps();
+        test_animation();
+        test_animation_aliases();
+        test_controller_comparison();
+        test_prefab_root_names();
+        test_mesh_cache_manifest();
+        test_project_shader_policy();
+        test_publication();
+        test_shader_byte_comparison();
+        test_shader_variant_metadata();
+        test_shader_metadata_comparison();
+        std::cout << "Recovery tests passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

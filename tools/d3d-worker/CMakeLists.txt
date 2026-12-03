@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.20)
+project(VrcaD3DWorker LANGUAGES CXX)
+if(NOT WIN32)
+    message(FATAL_ERROR "Use a Windows x64 toolchain; the worker runs under Release wibo")
+endif()
+include(CTest)
+set(D3D_WORKER_RUNNER "" CACHE FILEPATH "Release wibo64 executable")
+set(D3D_WORKER_DLL "" CACHE FILEPATH "Explicit x64 D3DCompiler DLL for controlled tests")
+if(BUILD_TESTING AND D3D_WORKER_RUNNER AND D3D_WORKER_DLL)
+    if(NOT EXISTS "${D3D_WORKER_RUNNER}" OR NOT EXISTS "${D3D_WORKER_DLL}")
+        message(FATAL_ERROR "Configured D3D worker test runner or DLL is absent")
+    endif()
+    add_test(NAME d3d_worker_controlled_compile COMMAND "${CMAKE_COMMAND}"
+        "-DRUNNER=${D3D_WORKER_RUNNER}" "-DWORKER=$<TARGET_FILE:vrca-d3d-worker>"
+        "-DDLL=${D3D_WORKER_DLL}" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/constant.hlsl"
+        "-DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/controlled-test"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check.cmake")
+endif()
+add_executable(vrca-d3d-worker main.cpp)
+target_compile_features(vrca-d3d-worker PRIVATE cxx_std_20)
+set_target_properties(vrca-d3d-worker PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_compile_options(vrca-d3d-worker PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_options(vrca-d3d-worker PRIVATE -static -municode)
+elseif(MSVC)
+    target_compile_options(vrca-d3d-worker PRIVATE /W4 /WX)
+    target_link_options(vrca-d3d-worker PRIVATE /SUBSYSTEM:CONSOLE)
+endif()

@@ -1,0 +1,6 @@
+[submodule "external/UnityCommon"]
+	path = external/UnityCommon
+	url = ../UnityCommon
+[submodule "external/DXBCSandbox"]
+	path = external/DXBCSandbox
+	url = ../DXBCSandbox

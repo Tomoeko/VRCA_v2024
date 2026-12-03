@@ -1,1 +1,6 @@
 /Files
+**/bin/
+**/obj/
+.DS_Store
+TestResults/
+/build*/
