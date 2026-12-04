@@ -62,6 +62,9 @@ VRChat's Unity 2022.3.22f1 player family, including bundles stamped `-DWR`.
 
 - Build in Release and run focused positive and negative tests for changed
   parsing, path handling, references, publication, and byte comparison contracts.
+- Use synthetic names, independently generated IDs, and controlled payloads in
+  tracked tests. Keep private avatar names, identities, and corpus data in ignored
+  `Files/` validation inputs and reports.
 - Validate the real target inventory and exported project. Use the correct Unity
   editor and Windows D3D11 build target for relevant import/build checks.
 - For byte-affecting DXBCSandbox changes, run its affected portable tests and

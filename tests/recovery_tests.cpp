@@ -681,7 +681,144 @@ void test_prefab_root_names() {
         check((report.find("\"name_matches_filename\":false") != std::string::npos) ==
                   (scenario == 2),
               "nonportable root spelling is reported instead of claiming name preservation");
+        if (scenario == 1) {
+            const auto preserved = directory.path / "preserved";
+            vrca::export_project(bundle, inventory, preserved, {}, {}, source_path, {}, {true});
+            check(std::filesystem::exists(preserved / "Assets/Recovered/Prefabs/10/Shared Root.prefab") &&
+                      std::filesystem::exists(preserved / "Assets/Recovered/Prefabs/11/Shared Root.prefab"),
+                  "preserve-name-ids retains distinct original ID folders and root names");
+        }
     }
+}
+
+void test_project_names() {
+    const std::string suffix = "$7b6373a1-efa1-4676-b58a-a915c7af125e";
+    for (const auto& [source, target] : std::vector<std::pair<std::string, std::string>>{
+             {"AccessoryAnchor" + suffix, "AccessoryAnchor"},
+             {"Generated accessory mesh_5289819407948723294", "Generated accessory mesh"},
+             {"Mesh_-892074322861", "Mesh"},
+             {"FT_9523f51ec68370890df4a0c8824ffc8b", "FT"},
+             {"prefab-id-v1_avtr_6f89d135-96be-4e5a-bb53-6b57751c38e1_5423601179",
+              "Recovered Avatar"},
+             {"Joint.008", "Joint.008"}, {"Surface1", "Surface1"},
+             {"Feature2Weight_True_2", "Feature2Weight_True_2"},
+             {"Root$7b6373a1-efa1-4676-b58a-a915c7af125z", "Root$7b6373a1-efa1-4676-b58a-a915c7af125z"}}) {
+        check(vrca::clean_object_name(source) == target, "presentation suffix cleanup");
+    }
+    check(vrca::project_file_stem("CON.txt") == "_CON.txt", "Windows reserved file name");
+    check(vrca::project_file_stem("../unsafe/") == ".._unsafe_", "nonportable file characters");
+    check(vrca::project_file_stem(std::string(79, 'a') + "»").size() == 79,
+          "UTF-8 sequence is never split at filename length limit");
+    reject([&] { (void)vrca::project_file_stem(std::string("bad\xff", 4)); });
+
+    Fixture fixture;
+    vrca::AssetFile file;
+    const auto object = [&](int id, std::string name, std::string path) {
+        vrca::Asset asset;
+        asset.class_id = 1;
+        asset.object.path_id = id;
+        asset.name = std::move(name);
+        asset.hierarchy_path = std::move(path);
+        asset.value = fixture.object("Base", {fixture.text("m_Name", asset.name)});
+        return asset;
+    };
+    file.assets.push_back(object(1, "Root", "Root"));
+    file.assets.push_back(object(2, "AccessoryAnchor" + suffix, "Root/AccessoryAnchor" + suffix));
+    file.assets.push_back(object(3, "AccessoryAnchor", "Root/AccessoryAnchor"));
+    file.assets.push_back(object(4, "Tip", "Root/AccessoryAnchor" + suffix + "/Tip"));
+    auto clip = fixture.clip(false);
+    clip.object.path_id = 5;
+    clip.name = "Clip_123456789";
+    clip.value->children.push_back(fixture.object(
+        "binding", {fixture.integer("path", vrca::unity_crc32("AccessoryAnchor" + suffix)),
+                    fixture.text("name", "Feature91/FunctionalParameter"),
+                    fixture.text("path", "AccessoryAnchor" + suffix + "/Tip")}));
+    file.assets.push_back(clip);
+    vrca::Asset avatar;
+    avatar.class_id = 90;
+    avatar.object.path_id = 6;
+    avatar.name = "Avatar";
+    const auto old_path_hash = vrca::unity_crc32("AccessoryAnchor" + suffix);
+    avatar.value = fixture.object("Base", {
+        fixture.array("m_TOS", {fixture.object("data", {
+            fixture.integer("first", old_path_hash), fixture.text("second", "AccessoryAnchor" + suffix)})}),
+        fixture.array("m_ID", {fixture.integer("data", old_path_hash)}),
+        fixture.array("m_SkeletonNameIDArray", {fixture.integer("data", old_path_hash)}),
+        fixture.object("m_HumanDescription", {fixture.text("m_BoneName", "AccessoryAnchor" + suffix)})});
+    file.assets.push_back(avatar);
+    vrca::Asset mesh;
+    mesh.class_id = 43;
+    mesh.object.path_id = 7;
+    mesh.name = "Mesh";
+    mesh.value = fixture.object("Base", {
+        fixture.array("m_BoneNameHashes", {fixture.integer("data", old_path_hash)}),
+        fixture.integer("m_RootBoneNameHash", old_path_hash),
+        fixture.text("blendShapeName", "AccessoryAnchor" + suffix)});
+    file.assets.push_back(mesh);
+    const auto names = vrca::plan_project_names(file, {});
+    check(names.objects.at(2) == "AccessoryAnchor (2)" && names.objects.at(3) == "AccessoryAnchor",
+          "cleanup-created sibling collisions preserve existing sibling names");
+    check(names.paths.at("AccessoryAnchor" + suffix + "/Tip") == "AccessoryAnchor (2)/Tip",
+          "descendant paths follow renamed parents");
+    const auto renamed = vrca::apply_project_names(clip, names);
+    const auto* binding = renamed.value->find("binding");
+    check(renamed.name == "Clip" && binding->children[0].bits == vrca::unity_crc32("AccessoryAnchor (2)") &&
+              binding->children[1].text == "Feature91/FunctionalParameter" &&
+              binding->children[2].text == "AccessoryAnchor (2)/Tip",
+          "serialized clip path hashes and string paths change together without touching parameters");
+    check(clip.name == "Clip_123456789" &&
+              clip.value->find("binding")->children[2].text == "AccessoryAnchor" + suffix + "/Tip",
+          "name planning and application preserve original inventory evidence");
+    const auto renamed_avatar = vrca::apply_project_names(avatar, names);
+    const auto renamed_mesh = vrca::apply_project_names(mesh, names);
+    const auto new_hash = vrca::unity_crc32("AccessoryAnchor (2)");
+    check(renamed_avatar.value->find("m_TOS")->children[0].children[0].bits == new_hash &&
+              renamed_avatar.value->find("m_TOS")->children[0].children[1].text == "AccessoryAnchor (2)" &&
+              renamed_avatar.value->find("m_ID")->children[0].bits == new_hash &&
+              renamed_avatar.value->find("m_SkeletonNameIDArray")->children[0].bits == new_hash &&
+              renamed_avatar.value->find("m_HumanDescription")->find("m_BoneName")->text ==
+                  "AccessoryAnchor (2)" &&
+              renamed_mesh.value->find("m_BoneNameHashes")->children[0].bits == new_hash &&
+              renamed_mesh.value->find("m_RootBoneNameHash")->bits == new_hash &&
+              renamed_mesh.value->find("blendShapeName")->text == "AccessoryAnchor" + suffix,
+          "Avatar path and name hashes follow hierarchy cleanup while shape identifiers stay intact");
+    const auto intact = vrca::plan_project_names(file, {true});
+    check(intact.objects.at(2) == file.assets[1].name &&
+              intact.paths.at("AccessoryAnchor" + suffix) == "AccessoryAnchor" + suffix &&
+              vrca::apply_project_names(clip, intact).name == clip.name,
+          "preserve-name-ids keeps original names and bindings");
+}
+
+void test_project_identities() {
+    TemporaryDirectory directory;
+    const auto manifest = directory.path / "identities.tsv";
+    const auto hash = std::string(64, 'a');
+    const auto header = "vrca.asset-identities\t1\nsource_sha256\t" + hash + '\n';
+    const auto write = [&](const std::string& text) {
+        std::ofstream(manifest, std::ios::binary) << text;
+    };
+    write(header + "-42\t48\tAssets/Recovered/Shader/Readable.shader\n");
+    const auto identities = vrca::read_project_identities(manifest, hash);
+    vrca::Asset asset;
+    asset.class_id = 48;
+    asset.container_paths = {"assets/recovered/shader/readable.shader"};
+    check(vrca::project_asset_identity(asset, identities) == -42 &&
+              identities.manifest_hash == vrca::sha256(vrca::read_file(manifest)),
+          "explicit identity manifest resolves lowercased readable bundle paths");
+    asset.class_id = 21;
+    reject([&] { (void)vrca::project_asset_identity(asset, identities); });
+    reject([&] { (void)vrca::read_project_identities(manifest, std::string(64, 'b')); });
+    for (const auto& invalid : {
+             "-42\t48\tAssets/../escape.shader\n",
+             "-42\t48\t/absolute.shader\n", "0\t48\tAssets/Null.shader\n",
+             "-42\t48\tAssets/A.shader\n-42\t48\tAssets/B.shader\n",
+             "-42\t48\tAssets/A.shader\n-43\t48\tAssets/a.shader\n",
+             "-42\t48\tAssets/A.shader\textra\n"}) {
+        write(header + invalid);
+        reject([&] { (void)vrca::read_project_identities(manifest, hash); });
+    }
+    write(header);
+    reject([&] { (void)vrca::read_project_identities(manifest, hash); });
 }
 
 void test_project_shader_policy() {
@@ -885,9 +1022,13 @@ void test_project_shader_policy() {
         (void)vrca::install_shader_inputs(inventory, {library_path},
                                           directory.path / "ambiguous-project");
     });
-    const auto shader_path = project / "Assets/Recovered/Shader/unnamed_-42.shader";
+    const auto shader_path = project / "Assets/Recovered/Shader/unnamed.shader";
     check(std::filesystem::exists(shader_path),
           "project exports dummies through the ShaderImporter");
+    const auto preserved_project = directory.path / "preserved-shader-project";
+    vrca::export_project({}, inventory, preserved_project, {}, {}, source_path, {}, {true});
+    check(std::filesystem::exists(preserved_project / "Assets/Recovered/Shader/unnamed_-42.shader"),
+          "preserve-name-ids retains legacy asset filename identities");
     const auto meta_bytes = vrca::read_file(shader_path.string() + ".meta");
     const auto report_bytes = vrca::read_file(project / "Recovery/shaders.json");
     const std::string meta(meta_bytes.begin(), meta_bytes.end());
@@ -905,14 +1046,14 @@ void test_project_shader_policy() {
           "unverified dummy exports report source hashes without inventing compiler evidence");
 
     const auto replacement_library = directory.path / "replacement-library";
-    const auto replacement = replacement_library / "Assets/Recovered/Shader/unnamed_-42.shader";
+    const auto replacement = replacement_library / "Assets/Recovered/Shader/unnamed.shader";
     std::filesystem::create_directories(replacement.parent_path());
     std::ofstream(replacement) << "Shader \"Controlled/Original\" { Properties {} SubShader {} }\n";
     std::ofstream(replacement.string() + ".meta")
         << "fileFormatVersion: 2\nguid: " << std::string(32, 'd') << '\n';
     const auto replaced = vrca::install_shader_inputs(inventory, {replacement_library}, project);
     check(replaced.selections.size() == 1 &&
-              replaced.selections[0].asset_path == "Assets/Recovered/Shader/unnamed_-42.shader" &&
+              replaced.selections[0].asset_path == "Assets/Recovered/Shader/unnamed.shader" &&
               vrca::read_file(shader_path) == vrca::read_file(replacement) &&
               vrca::read_file(shader_path.string() + ".meta") ==
                   vrca::read_file(replacement.string() + ".meta"),
@@ -1469,6 +1610,8 @@ int main() {
         test_animation_aliases();
         test_controller_comparison();
         test_prefab_root_names();
+        test_project_names();
+        test_project_identities();
         test_mesh_cache_manifest();
         test_project_shader_policy();
         test_locked_material_identity();

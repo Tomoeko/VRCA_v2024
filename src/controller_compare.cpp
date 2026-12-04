@@ -19,7 +19,17 @@ const Value& field(const Value& value, std::string_view name) {
     }
     return *result;
 }
-std::int64_t origin_id(const Asset& asset, const AssetFile& source) {
+std::int64_t origin_id(const Asset& asset, const AssetFile& source,
+                       const ProjectIdentities* identities) {
+    if (identities) {
+        const auto id = project_asset_identity(asset, *identities);
+        if (id && std::any_of(source.assets.begin(), source.assets.end(), [&](const Asset& original) {
+                return original.object.path_id == *id && original.class_id == asset.class_id;
+            })) {
+            return *id;
+        }
+        throw Error("rebuilt reference has no declared source identity in this project");
+    }
     std::optional<std::int64_t> result;
     for (const auto& path : asset.container_paths) {
         const auto stem = std::filesystem::path(path).stem().string();
@@ -51,8 +61,9 @@ std::int64_t origin_id(const Asset& asset, const AssetFile& source) {
 class Comparison {
   public:
     Comparison(const Asset& original, const AssetFile& source, const Asset& rebuilt,
-               const AssetFile& rebuilt_file)
-        : original_(original), source_(source), rebuilt_(rebuilt), rebuilt_file_(rebuilt_file) {}
+               const AssetFile& rebuilt_file, const ProjectIdentities* identities)
+        : original_(original), source_(source), rebuilt_(rebuilt), rebuilt_file_(rebuilt_file),
+          identities_(identities) {}
 
     Result run() {
         if (!original_.value || !rebuilt_.value) {
@@ -70,6 +81,7 @@ class Comparison {
     const AssetFile& source_;
     const Asset& rebuilt_;
     const AssetFile& rebuilt_file_;
+    const ProjectIdentities* identities_;
     std::vector<std::string> differences_;
 
     void difference(const std::string& path, std::string_view reason) {
@@ -88,7 +100,7 @@ class Comparison {
         if (found == rebuilt_file_.assets.end()) {
             throw Error("rebuilt controller has a dangling reference");
         }
-        return origin_id(*found, source_);
+        return origin_id(*found, source_, identities_);
     }
     std::int64_t clip(const Value& index, bool rebuilt) const {
         if (std::uint32_t(index.bits) == 0xffffffff) {
@@ -208,9 +220,13 @@ class Comparison {
 };
 } // namespace
 bool compare_controller_bundles(std::ostream& output, const Inventory& source,
-                                const std::vector<Inventory>& rebuilt) {
+                                const std::vector<Inventory>& rebuilt,
+                                const ProjectIdentities* identities) {
     if (source.files.size() != 1 || source.failed_objects != 0) {
         throw Error("controller comparison requires one complete source serialized member");
+    }
+    if (identities && identities->source_hash != source.source_hash) {
+        throw Error("project identities belong to another source bundle");
     }
     const auto& original_file = source.files.front();
     std::map<std::int64_t, Result> reports;
@@ -223,14 +239,14 @@ bool compare_controller_bundles(std::ostream& output, const Inventory& source,
                 if (asset.class_id != 91) {
                     continue;
                 }
-                const auto id = origin_id(asset, original_file);
+                const auto id = origin_id(asset, original_file, identities);
                 const auto found = std::find_if(
                     original_file.assets.begin(), original_file.assets.end(),
                     [&](const Asset& original) { return original.object.path_id == id; });
                 if (reports.contains(id)) {
                     throw Error("duplicate rebuilt controller source identity");
                 }
-                reports.emplace(id, Comparison(*found, original_file, asset, file).run());
+                reports.emplace(id, Comparison(*found, original_file, asset, file, identities).run());
             }
         }
     }

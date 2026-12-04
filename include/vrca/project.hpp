@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "vrca/inventory.hpp"
+#include "vrca/project_names.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -24,5 +25,6 @@ using ScriptMap = std::map<std::string, ScriptReference>;
 void export_project(const Bundle& bundle, const Inventory& inventory,
                     const std::filesystem::path& output, const ScriptMap& scripts,
                     const std::filesystem::path& sdk_root, const std::filesystem::path& source_path,
-                    const std::filesystem::path& shader_evidence = {});
+                    const std::filesystem::path& shader_evidence = {},
+                    ProjectOptions options = {});
 } // namespace vrca

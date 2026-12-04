@@ -48,6 +48,8 @@ add_library(vrca_core
     src/unity_yaml.cpp
     src/publication.cpp
     src/project.cpp
+    src/project_names.cpp
+    src/project_identity.cpp
     src/shader_compare.cpp
     src/shader_metadata_compare.cpp
     src/shader_export.cpp

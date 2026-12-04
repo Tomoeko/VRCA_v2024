@@ -39,6 +39,8 @@ struct ExportContext {
     std::map<AssetKey, ControllerRecovery> controllers;
     std::map<AssetKey, ShaderExport> shaders;
     std::map<AssetKey, std::string> material_guids;
+    std::map<std::string, ProjectNames> names;
+    ProjectOptions options;
 };
 static std::string pointer_member(const AssetFile& file, const PPtr& pointer) {
     if (pointer.file_id == 0) {
@@ -129,24 +131,6 @@ std::string source_asset_guid(std::string_view source_hash, std::string_view mem
                               std::int64_t path_id) {
     return stable_guid(std::string(source_hash) + std::string(member) + std::to_string(path_id));
 }
-static std::string safe_name(std::string_view source) {
-    std::string result;
-    for (unsigned char character : source) {
-        if (result.size() >= 80) {
-            break;
-        }
-        if (character < 32 ||
-            std::string_view("<>:\"/\\|?*").find(char(character)) != std::string_view::npos) {
-            result += '_';
-        } else {
-            result += char(character);
-        }
-    }
-    while (!result.empty() && (result.back() == '.' || result.back() == ' ')) {
-        result.pop_back();
-    }
-    return result.empty() || result == "." || result == ".." ? "unnamed" : result;
-}
 static bool is_component(const Asset& asset) {
     if (asset.class_id == 1) {
         return true;
@@ -198,7 +182,40 @@ static std::filesystem::path extension_for(const Asset& asset) {
     return ".asset";
 }
 static void plan_locations(ExportContext& context, const ScriptMap& scripts) {
+    std::set<std::string> used_paths;
+    const auto unique_path = [&](const std::filesystem::path& path) {
+        auto result = path;
+        for (std::size_t index = 2;; ++index) {
+            auto key = result.generic_string();
+            for (auto& c : key) {
+                if (c >= 'A' && c <= 'Z') {
+                    c = char(c - 'A' + 'a');
+                }
+            }
+            if (used_paths.insert(key).second) {
+                return result;
+            }
+            result = path.parent_path() /
+                     (path.stem().string() + " (" + std::to_string(index) + ')' +
+                      path.extension().string());
+        }
+    };
     for (const auto& file : context.inventory.files) {
+        const auto& names = context.names.at(file.member_path);
+        std::map<std::int64_t, std::filesystem::path> prefab_paths;
+        for (const auto& asset : file.assets) {
+            if (asset.class_id != 1 || asset.root_game_object != asset.object.path_id) {
+                continue;
+            }
+            const auto stem = project_file_stem(names.objects.at(asset.object.path_id));
+            const auto directory = context.options.preserve_name_ids
+                                       ? std::to_string(asset.object.path_id)
+                                       : stem;
+            // Duplicate root display names stay intact; their folders distinguish them.
+            const auto folder = unique_path(std::filesystem::path("Assets/Recovered/Prefabs") /
+                                            directory);
+            prefab_paths.emplace(asset.object.path_id, folder / (stem + ".prefab"));
+        }
         const auto prefab_guid =
             stable_guid(context.inventory.source_hash + file.member_path + "prefab");
         for (const auto& asset : file.assets) {
@@ -236,14 +253,16 @@ static void plan_locations(ExportContext& context, const ScriptMap& scripts) {
                 }
                 // Unity derives the imported root name from the prefab filename.
                 // Isolate identities in parent folders so duplicate names stay intact.
-                location.path = std::filesystem::path("Assets/Recovered/Prefabs") /
-                                std::to_string(root->object.path_id) /
-                                (safe_name(root->name) + ".prefab");
+                location.path = prefab_paths.at(root->object.path_id);
                 location.guid = stable_guid(prefab_guid + std::to_string(root->object.path_id));
             } else {
-                location.path = std::filesystem::path("Assets/Recovered") / asset.class_name /
-                                (safe_name(asset.name) + "_" + std::to_string(id) +
-                                 extension_for(asset).string());
+                const auto suffix = context.options.preserve_name_ids
+                                        ? "_" + std::to_string(id)
+                                        : "";
+                location.path = unique_path(
+                    std::filesystem::path("Assets/Recovered") / asset.class_name /
+                    (project_file_stem(names.objects.at(id)) + suffix +
+                     extension_for(asset).string()));
                 location.guid =
                     source_asset_guid(context.inventory.source_hash, file.member_path, id);
             }
@@ -508,7 +527,7 @@ static void write_meta(const std::filesystem::path& path, const AssetLocation& l
 void export_project(const Bundle& bundle, const Inventory& inventory,
                     const std::filesystem::path& output, const ScriptMap& scripts,
                     const std::filesystem::path& sdk_root, const std::filesystem::path& source_path,
-                    const std::filesystem::path& shader_evidence) {
+                    const std::filesystem::path& shader_evidence, ProjectOptions options) {
     if (inventory.failed_objects != 0) {
         throw Error("conversion requires complete decoded inventory");
     }
@@ -522,14 +541,24 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
     const auto evidence = shader_evidence.empty()
                               ? nullptr
                               : read_shader_build_evidence(shader_evidence, inventory.source_hash);
-    ExportContext context{bundle, inventory, {}, {}, {}, {}, {}, {}};
+    ExportContext context{bundle, inventory, {}, {}, {}, {}, {}, {}, {}, options};
+    for (const auto& file : inventory.files) {
+        context.names.emplace(file.member_path, plan_project_names(file, options));
+    }
     plan_locations(context, scripts);
     for (const auto& file : inventory.files) {
         const auto names = collect_animation_names(file);
         for (const auto& asset : file.assets) {
             if (asset.class_id == 74) {
+                auto animation = recover_animation(asset, names);
+                for (auto& curve : animation.curves) {
+                    const auto& paths = context.names.at(file.member_path).paths;
+                    if (const auto found = paths.find(curve.path); found != paths.end()) {
+                        curve.path = found->second;
+                    }
+                }
                 context.animations.emplace(AssetKey(file.member_path, asset.object.path_id),
-                                           recover_animation(asset, names));
+                                           std::move(animation));
             }
         }
     }
@@ -651,13 +680,14 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                 if (asset.class_id == 91) {
                     const auto& location =
                         context.locations.at({file.member_path, asset.object.path_id});
+                    const auto named = apply_project_names(asset, context.names.at(file.member_path));
+                    auto controller = recover_controller(named, [&](PPtr pointer) {
+                        std::ostringstream reference;
+                        write_pointer(reference, context, file, location, pointer);
+                        return reference.str();
+                    });
                     context.controllers.emplace(AssetKey(file.member_path, asset.object.path_id),
-                                                recover_controller(asset, [&](PPtr pointer) {
-                                                    std::ostringstream reference;
-                                                    write_pointer(reference, context, file,
-                                                                  location, pointer);
-                                                    return reference.str();
-                                                }));
+                                                std::move(controller));
                 }
             }
         }
@@ -678,7 +708,9 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                     auto asset_output = output_file(staging / path);
                     asset_output << "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n";
                     for (const auto* asset : assets) {
-                        write_asset(asset_output, *asset, context, file, location);
+                        write_asset(asset_output,
+                                    apply_project_names(*asset, context.names.at(file.member_path)),
+                                    context, file, location);
                     }
                     asset_output.close();
                 }
@@ -911,6 +943,8 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                     context.locations.at({file.member_path, asset.object.path_id});
                 report << "{\"source_id\":" << asset.object.path_id
                        << ",\"name\":" << json_string(asset.name)
+                       << ",\"exported_name\":"
+                       << json_string(context.names.at(file.member_path).objects.at(asset.object.path_id))
                        << ",\"asset_path\":" << json_string(location.path.generic_string())
                        << ",\"guid\":" << json_string(location.guid)
                        << ",\"name_matches_filename\":"
@@ -928,6 +962,65 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
             }
         }
         paths.close();
+        auto asset_identities = output_file(staging / "Recovery/asset-identities.tsv");
+        asset_identities << "vrca.asset-identities\t1\nsource_sha256\t" << inventory.source_hash
+                         << '\n';
+        for (const auto& file : inventory.files) {
+            for (const auto& asset : file.assets) {
+                const auto location = context.locations.find({file.member_path, asset.object.path_id});
+                if (location == context.locations.end() || location->second.path.empty() ||
+                    (is_component(asset) &&
+                     (asset.class_id != 1 || asset.object.path_id != asset.root_game_object))) {
+                    continue;
+                }
+                asset_identities << asset.object.path_id << '\t' << asset.class_id << '\t'
+                                 << location->second.path.generic_string() << '\n';
+            }
+        }
+        asset_identities.close();
+        auto name_report = output_file(staging / "Recovery/names.json");
+        name_report << "{\"schema\":\"vrca.project-names\",\"version\":1,\"source_sha256\":"
+                    << json_string(inventory.source_hash) << ",\"preserve_name_ids\":"
+                    << (options.preserve_name_ids ? "true" : "false")
+                    << ",\"name_provenance\":\"presentation cleanup; original names retained in "
+                       "inventory\",\"objects\":[";
+        bool first_name = true;
+        for (const auto& file : inventory.files) {
+            const auto& names = context.names.at(file.member_path);
+            for (const auto& asset : file.assets) {
+                const auto& name = names.objects.at(asset.object.path_id);
+                if (name == asset.name) {
+                    continue;
+                }
+                if (!first_name) {
+                    name_report << ',';
+                }
+                first_name = false;
+                name_report << "{\"member\":" << json_string(file.member_path)
+                            << ",\"path_id\":" << asset.object.path_id << ",\"original\":"
+                            << json_string(asset.name) << ",\"exported\":" << json_string(name)
+                            << '}';
+            }
+        }
+        name_report << "],\"hierarchy_paths\":[";
+        bool first_path = true;
+        for (const auto& file : inventory.files) {
+            for (const auto& [source, target] : context.names.at(file.member_path).paths) {
+                if (source == target) {
+                    continue;
+                }
+                if (!first_path) {
+                    name_report << ',';
+                }
+                first_path = false;
+                name_report << "{\"member\":" << json_string(file.member_path)
+                            << ",\"original\":" << json_string(source) << ",\"exported\":"
+                            << json_string(target) << ",\"original_crc32\":" << unity_crc32(source)
+                            << ",\"exported_crc32\":" << unity_crc32(target) << '}';
+            }
+        }
+        name_report << "]}\n";
+        name_report.close();
         auto identities = output_file(staging / "Recovery/material-identities.json");
         identities << "{\"schema\":\"vrca.material-identities\",\"version\":1,"
                       "\"provenance\":\"singleton AllLockedGUIDS, matching locked shader suffix "

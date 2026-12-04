@@ -407,15 +407,20 @@ ShaderVerification verify_shader_rebuild(const AssetFile& file, const Asset& ass
 }
 
 bool compare_shader_bundles(std::ostream& output, const Inventory& source,
-                            const std::vector<Inventory>& rebuilt) {
+                            const std::vector<Inventory>& rebuilt,
+                            const ProjectIdentities* identities) {
 #ifndef VRCA_WITH_DXBC
     (void)output;
     (void)source;
     (void)rebuilt;
+    (void)identities;
     throw Error("shader byte comparison requires DXBCSandbox at configure time");
 #else
     if (source.failed_objects || source.files.size() != 1) {
         throw Error("shader comparison requires one complete source serialized member");
+    }
+    if (identities && identities->source_hash != source.source_hash) {
+        throw Error("project identities belong to another source bundle");
     }
     std::map<std::int64_t, RebuiltShader> candidates;
     std::vector<RebuiltShader> unattributed;
@@ -428,7 +433,8 @@ bool compare_shader_bundles(std::ostream& output, const Inventory& source,
                 if (asset.class_id != 48) {
                     continue;
                 }
-                const auto id = original_id(asset);
+                const auto id = identities ? project_asset_identity(asset, *identities)
+                                           : original_id(asset);
                 if (!id) {
                     unattributed.push_back({&file, &asset});
                 } else if (!candidates.emplace(*id, RebuiltShader{&file, &asset}).second) {

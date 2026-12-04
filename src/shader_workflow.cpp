@@ -274,7 +274,7 @@ void export_with_shader_inputs(const Bundle& bundle, const Inventory& inventory,
                                const std::filesystem::path& sdk_root,
                                const std::filesystem::path& source_path,
                                const std::vector<std::filesystem::path>& shader_inputs,
-                               const std::filesystem::path& unity_editor) {
+                               const std::filesystem::path& unity_editor, ProjectOptions options) {
     if (sdk_root.empty() || !std::filesystem::is_regular_file(unity_editor)) {
         throw Error("supplied shader compilation requires --sdk-root and an existing "
                     "--unity-editor executable");
@@ -292,7 +292,7 @@ void export_with_shader_inputs(const Bundle& bundle, const Inventory& inventory,
     StagedDirectory staged(output);
     const auto project = staged.path() / "ShaderValidationProject";
     std::cerr << "Preparing an isolated supplied-shader validation project\n";
-    export_project(bundle, inventory, project, scripts, sdk_root, source_path);
+    export_project(bundle, inventory, project, scripts, sdk_root, source_path, {}, options);
     const auto plan = install_shader_inputs(inventory, shader_inputs, project);
     write_plan(inventory, project, plan);
     std::cerr << "Reconstructing supplied shader locks\n";
@@ -304,7 +304,7 @@ void export_with_shader_inputs(const Bundle& bundle, const Inventory& inventory,
                staged.path() / "shader-compile.log");
     const auto recovered = staged.path() / "RecoveredProject";
     export_project(bundle, inventory, recovered, scripts, sdk_root, source_path,
-                   project / "ShaderInputBundles");
+                   project / "ShaderInputBundles", options);
     {
         auto provenance = create_file(recovered / "Recovery/ShaderInputs/inputs.json");
         provenance << plan.provenance_json;

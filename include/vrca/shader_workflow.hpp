@@ -11,5 +11,6 @@ void export_with_shader_inputs(const Bundle& bundle, const Inventory& inventory,
                                const std::filesystem::path& sdk_root,
                                const std::filesystem::path& source_path,
                                const std::vector<std::filesystem::path>& shader_inputs,
-                               const std::filesystem::path& unity_editor);
+                               const std::filesystem::path& unity_editor,
+                               ProjectOptions options = {});
 } // namespace vrca

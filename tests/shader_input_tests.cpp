@@ -262,7 +262,7 @@ void test_declarations() {
 "Shader" "Wrong/Quoted"
 Shader "Controlled/Discovery" {
     Properties {
-        [HideInInspector] shader_master_label ("Poiyomi 9.0.57", Float) = 0
+        [HideInInspector] shader_master_label ("Poiyomi 9.8.31", Float) = 0
         [Enum(A, 0, B, 1)] _Mode ("Brackets [ ] and quote \"", Range(0, 1)) = 1
         _Color ("Color", Color) = (1, 0, 0, 1)
         _Texture ("Texture", 2D) = "white" {}
@@ -271,11 +271,11 @@ Shader "Controlled/Discovery" {
 }
 )source");
     check(shader && shader->name == "Controlled/Discovery" && shader->properties.size() == 4 &&
-              shader->version_label == "Poiyomi 9.0.57" && shader->properties[1].type == "Range" &&
+              shader->version_label == "Poiyomi 9.8.31" && shader->properties[1].type == "Range" &&
               shader->properties[1].default_literal == "1" && shader->properties[3].type == "2D",
           "declarations ignore comments, quoted names and drawer punctuation");
     const auto lil = vrca::inspect_shader_source(
-        "\xef\xbb\xbfShader \"Hidden/lilToonFurTwoPass\" { Properties { "
+        "\xef\xbb\xbfShader \"Hidden/Controlled/LayeredSurface\" { Properties { "
         "_lilToonVersion (\"Version\", Int) = 43 } }");
     check(lil && lil->version_label == "lilToon:43", "lilToon source version and BOM");
     check(!vrca::inspect_shader_source("// Shader \"Comment\" {}\nfloat4 value;"),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "vrca/project_identity.hpp"
 #include "vrca/inventory.hpp"
 #include <array>
 #include <compare>
@@ -88,9 +89,11 @@ void write_shader_variant_rules(std::ostream& output, const Inventory& inventory
 // metadata and complete DXBC bytes. Every source row remains in the result.
 [[nodiscard]] ShaderRowsComparison compare_shader_rows(std::span<const ShaderVariant> source,
                                                        std::span<const ShaderVariant> rebuilt);
-// Compares every source Shader against explicit generated PathID container paths.
+// Compares every source Shader against explicit generated PathID container paths
+// or a source-bound export identity manifest for readable container paths.
 // Reports DXBC, selectors, parameter/input bindings, and serialized render state
 // independently. Does not establish dependency, import or runtime parity.
 [[nodiscard]] bool compare_shader_bundles(std::ostream& output, const Inventory& source,
-                                          const std::vector<Inventory>& rebuilt);
+                                          const std::vector<Inventory>& rebuilt,
+                                          const ProjectIdentities* identities = nullptr);
 } // namespace vrca

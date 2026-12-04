@@ -43,6 +43,16 @@ project paths are reported separately. Stripped original filenames cannot be
 recovered reliably. Animation aliases preserve original CRC32 bindings and carry
 explicit provenance. Missing SDK dependencies remain errors.
 
+Exports clean appended object IDs and UUIDs from presentation names and filenames.
+Hierarchy renames update animation bindings, Avatar paths and mesh bone hashes;
+functional parameters, blendshape identifiers, shader names and object references
+stay intact. `Recovery/names.json` records the original and exported names and path
+hashes. Add `--preserve-name-ids` to keep the original names and ID-based filenames.
+Short duplicate-name suffixes distinguish cleanup collisions without losing assets.
+For rebuilt bundles with readable container paths, pass `--project new-project`
+to `compare-shaders` or `compare-controllers`. The source-bound
+`Recovery/asset-identities.tsv` supplies their original object identities.
+
 Supply an unpacked shader folder, ZIP, `.unitypackage` or gzip tar archive:
 
 ```sh
