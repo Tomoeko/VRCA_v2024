@@ -4,6 +4,7 @@
 #include "vrca/controller.hpp"
 #include "vrca/mesh_cache.hpp"
 #include "vrca/publication.hpp"
+#include "vrca/shader_catalog.hpp"
 #include "vrca/shader_compare.hpp"
 #include "vrca/shader_export.hpp"
 #include "vrca/unity_yaml.hpp"
@@ -37,7 +38,83 @@ struct ExportContext {
     std::map<AssetKey, AnimationRecovery> animations;
     std::map<AssetKey, ControllerRecovery> controllers;
     std::map<AssetKey, ShaderExport> shaders;
+    std::map<AssetKey, std::string> material_guids;
 };
+static std::string pointer_member(const AssetFile& file, const PPtr& pointer) {
+    if (pointer.file_id == 0) {
+        return file.member_path;
+    }
+    if (pointer.file_id < 1 || std::size_t(pointer.file_id) > file.file.externals.size()) {
+        throw Error("invalid external PPtr file index");
+    }
+    return std::filesystem::path(file.file.externals[std::size_t(pointer.file_id - 1)].path)
+        .filename()
+        .string();
+}
+std::map<AssetKey, std::string> recover_locked_material_guids(const Inventory& inventory) {
+    std::map<AssetKey, std::string> candidates;
+    std::map<std::string, std::size_t> owners;
+    std::map<AssetKey, std::size_t> shader_users;
+    for (const auto& file : inventory.files) {
+        for (const auto& material : file.assets) {
+            if (material.class_id != 21 || !material.value) {
+                continue;
+            }
+            const auto* shader = material.value->find("m_Shader");
+            const auto pointer = shader ? as_pptr(*shader) : std::nullopt;
+            if (pointer) {
+                ++shader_users[{pointer_member(file, *pointer), pointer->path_id}];
+            }
+        }
+    }
+    for (const auto& file : inventory.files) {
+        for (const auto& material : file.assets) {
+            if (material.class_id != 21 || !material.value) {
+                continue;
+            }
+            const auto* reference = material.value->find("m_Shader");
+            const auto pointer = reference ? as_pptr(*reference) : std::nullopt;
+            const auto* tags = material.value->find("stringTagMap");
+            const auto* entries = tags ? tags->array() : nullptr;
+            if (!pointer || pointer->file_id != 0 ||
+                shader_users[{file.member_path, pointer->path_id}] != 1 || !entries ||
+                entries->kind != ValueKind::array) {
+                continue;
+            }
+            std::string guid;
+            std::size_t matches = 0;
+            for (const auto& entry : entries->children) {
+                const auto* key = entry.find("first");
+                const auto* value = entry.find("second");
+                if (key && value && key->string() == "AllLockedGUIDS") {
+                    guid = value->string();
+                    ++matches;
+                }
+            }
+            if (matches != 1 || guid.size() != 32 ||
+                guid.find_first_not_of("0123456789abcdef") != guid.npos ||
+                guid.find_first_not_of('0') == guid.npos) {
+                continue;
+            }
+            const auto shader =
+                std::find_if(file.assets.begin(), file.assets.end(), [&](const Asset& asset) {
+                    return asset.class_id == 48 && asset.object.path_id == pointer->path_id;
+                });
+            const auto* form = shader != file.assets.end() && shader->value
+                                   ? shader->value->find("m_ParsedForm")
+                                   : nullptr;
+            const auto* name = form ? form->find("m_Name") : nullptr;
+            if (!name || !name->string().starts_with("Hidden/Locked/") ||
+                !name->string().ends_with('/' + guid)) {
+                continue;
+            }
+            candidates.emplace(AssetKey(file.member_path, material.object.path_id), guid);
+            ++owners[guid];
+        }
+    }
+    std::erase_if(candidates, [&](const auto& entry) { return owners.at(entry.second) != 1; });
+    return candidates;
+}
 static std::ofstream output_file(const std::filesystem::path& path) {
     std::filesystem::create_directories(path.parent_path());
     std::ofstream output(path, std::ios::binary);
@@ -173,6 +250,18 @@ static void plan_locations(ExportContext& context, const ScriptMap& scripts) {
             context.locations.emplace(AssetKey(file.member_path, id), std::move(location));
         }
     }
+    const auto candidates = recover_locked_material_guids(context.inventory);
+    std::set<std::string> reserved;
+    for (const auto& [key, location] : context.locations) {
+        (void)key;
+        reserved.insert(location.guid);
+    }
+    for (const auto& [key, guid] : candidates) {
+        if (reserved.insert(guid).second) {
+            context.locations.at(key).guid = guid;
+            context.material_guids.emplace(key, guid);
+        }
+    }
 }
 static void write_pointer(std::ostream& output, const ExportContext& context, const AssetFile& file,
                           const AssetLocation& current, const PPtr& pointer) {
@@ -180,15 +269,7 @@ static void write_pointer(std::ostream& output, const ExportContext& context, co
         output << "{fileID: 0}";
         return;
     }
-    std::string member = file.member_path;
-    if (pointer.file_id != 0) {
-        if (pointer.file_id < 1 || std::size_t(pointer.file_id) > file.file.externals.size()) {
-            throw Error("invalid external PPtr file index");
-        }
-        member = std::filesystem::path(file.file.externals[std::size_t(pointer.file_id - 1)].path)
-                     .filename()
-                     .string();
-    }
+    const auto member = pointer_member(file, pointer);
     const auto found = context.locations.find({member, pointer.path_id});
     if (found == context.locations.end()) {
         throw Error("unresolved object reference: " + member + ":" +
@@ -441,7 +522,7 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
     const auto evidence = shader_evidence.empty()
                               ? nullptr
                               : read_shader_build_evidence(shader_evidence, inventory.source_hash);
-    ExportContext context{bundle, inventory, {}, {}, {}, {}, {}};
+    ExportContext context{bundle, inventory, {}, {}, {}, {}, {}, {}};
     plan_locations(context, scripts);
     for (const auto& file : inventory.files) {
         const auto names = collect_animation_names(file);
@@ -492,6 +573,7 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
              {std::pair("VrcaValidation.cs", editor_resources::validation),
               std::pair("VrcaShaderValidation.cs", editor_resources::shader_validation),
               std::pair("VrcaShaderInputValidation.cs", editor_resources::shader_input_validation),
+              std::pair("VrcaShaderEditing.cs", editor_resources::shader_editing),
               std::pair("VrcaMeshCache.cs", editor_resources::mesh_cache),
               std::pair("VrcaShaderVariantFilter.cs", editor_resources::shader_filter)}) {
             auto editor = output_file(staging / "Assets/Editor" / name);
@@ -552,7 +634,7 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                 }
                 const auto destination = staging / path;
                 if (std::filesystem::exists(destination)) {
-                    if (!external_shader_paths.contains(path) || read_file(destination) != bytes) {
+                    if (read_file(destination) != bytes) {
                         throw Error("shader support file collides with a project file: " + path);
                     }
                     continue;
@@ -738,6 +820,31 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
         }
         shaders << "]}\n";
         shaders.close();
+        auto editing = output_file(staging / "Recovery/shader-editing.json");
+        editing << "{\"schema\":\"vrca.shader-editing\",\"version\":1,\"shaders\":[";
+        bool first_editing = true;
+        for (const auto& [key, shader] : context.shaders) {
+            if (!shader.byte_exact || !shader.name.starts_with("Hidden/Locked/")) {
+                continue;
+            }
+            const auto bytes = read_file(staging / context.locations.at(key).path);
+            const std::string source(bytes.begin(), bytes.end());
+            const auto parsed = inspect_shader_source(source);
+            if (!parsed || !parsed->property_content) {
+                throw Error("verified locked shader has no editable Properties block");
+            }
+            const auto [begin, length] = *parsed->property_content;
+            const auto suffix = ByteView(bytes).subspan(begin + length + 1);
+            if (!first_editing) {
+                editing << ',';
+            }
+            first_editing = false;
+            editing << "{\"path_id\":" << key.second << ",\"name\":" << json_string(shader.name)
+                    << ",\"body_sha256\":" << json_string(sha256(suffix))
+                    << ",\"properties\":" << json_string(source.substr(begin, length)) << '}';
+        }
+        editing << "]}\n";
+        editing.close();
         if (!external_shader_paths.empty()) {
             auto request = output_file(staging / "Recovery/shader-source-request.json");
             request << "{\"source_sha256\":" << json_string(inventory.source_hash)
@@ -821,6 +928,21 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
             }
         }
         paths.close();
+        auto identities = output_file(staging / "Recovery/material-identities.json");
+        identities << "{\"schema\":\"vrca.material-identities\",\"version\":1,"
+                      "\"provenance\":\"singleton AllLockedGUIDS, matching locked shader suffix "
+                      "and unique material reference\",\"materials\":[";
+        bool first_identity = true;
+        for (const auto& [key, guid] : context.material_guids) {
+            if (!first_identity) {
+                identities << ',';
+            }
+            first_identity = false;
+            identities << "{\"member\":" << json_string(key.first) << ",\"path_id\":" << key.second
+                       << ",\"guid\":" << json_string(guid) << '}';
+        }
+        identities << "]}\n";
+        identities.close();
         auto inventory_output = output_file(staging / "Recovery/inventory.json");
         write_inventory_json(inventory_output, bundle, inventory);
         inventory_output.close();

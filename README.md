@@ -21,6 +21,8 @@ bridge. Native bridge sources and standalone tests are in
 `tools/unity-cache-bridge`. Build the bridge for each Editor host you distribute.
 
 Read [AGENTS.md](AGENTS.md) and [STYLE.md](STYLE.md) before contributing.
+Run `tests/unity/run.cmake` with CMake's `-P` option, an explicit `UNITY_EDITOR`,
+and a new `TEST_DIRECTORY` to check Editor metadata recovery.
 
 ## Inspect and recover
 
@@ -57,6 +59,11 @@ DXBC container literally. Source/include snapshots and compiler identities bind
 accepted source to the actual compilation. Partial matches remain named dummies
 with original properties, settings and serialized bytes. A zero-program shader
 cannot establish a compilation claim.
+
+Exports retain supplied base libraries and Editor resources. Corroborated original
+material GUIDs preserve optimizer relock names. Compatible shader forks can restore
+original property metadata after reverting an edit, guarded by fingerprints of
+the generated properties and shader body.
 
 Original material values and derived mesh-cache bits are preserved during local
 builds. The Editor cache bridge requires unchanged source assets and a complete,

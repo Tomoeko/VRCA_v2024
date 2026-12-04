@@ -4,6 +4,7 @@
 #include "vrca/publication.hpp"
 #include "vrca/shader_catalog.hpp"
 #include "vrca/shader_export.hpp"
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <iostream>
@@ -175,6 +176,17 @@ void bind_sources(const Inventory& inventory, const std::filesystem::path& proje
         // non-source asset. Such metas cannot participate in shader compilation.
     }
     auto request = create_file(project / "Recovery/shader-source-request.json");
+    constexpr std::string_view profile_path = "Assets/Editor/shader-editing-profiles.tsv";
+    std::ofstream profiles;
+    if (std::any_of(plan.selections.begin(), plan.selections.end(),
+                    [](const auto& root) { return root.requires_lock; })) {
+        if (std::filesystem::exists(project / profile_path)) {
+            throw Error("generated shader editing profile collides with a supplied file");
+        }
+        profiles = create_file(project / profile_path);
+        profiles << "vrca.shader-editing-profiles\t1\n";
+        support.emplace_back(profile_path);
+    }
     request << "{\"source_sha256\":" << json_string(inventory.source_hash) << ",\"source_roots\":[";
     bool first = true;
     for (const auto& root : plan.selections) {
@@ -220,6 +232,16 @@ void bind_sources(const Inventory& inventory, const std::filesystem::path& proje
             throw Error("selected shader has no original object");
         }
         const auto source = read_file(project / path);
+        if (root.requires_lock) {
+            const std::string text(source.begin(), source.end());
+            const auto parsed = inspect_shader_source(text);
+            if (!parsed || !parsed->property_content) {
+                throw Error("optimized shader has no Properties block");
+            }
+            const auto [begin, length] = *parsed->property_content;
+            profiles << root.path_id << '\t' << sha256(ByteView(source).subspan(begin, length))
+                     << '\n';
+        }
         const auto restored =
             restore_shader_identity(std::string(source.begin(), source.end()), *original);
         auto output = create_file(project / path);
@@ -235,6 +257,9 @@ void bind_sources(const Inventory& inventory, const std::filesystem::path& proje
                 << '}';
     }
     request << "],\"library_roots\":[";
+    if (profiles.is_open()) {
+        profiles.close();
+    }
     for (std::size_t index = 0; index < support.size(); ++index) {
         if (index) {
             request << ',';

@@ -832,6 +832,11 @@ void test_project_shader_policy() {
     inventory.files.push_back(file);
     const auto project = directory.path / "project";
     vrca::export_project({}, inventory, project, {}, {}, source_path);
+    const auto empty_editing_bytes = vrca::read_file(project / "Recovery/shader-editing.json");
+    const std::string empty_editing(empty_editing_bytes.begin(), empty_editing_bytes.end());
+    check(empty_editing.find("\"shaders\":[]") != std::string::npos &&
+              std::filesystem::is_regular_file(project / "Assets/Editor/VrcaShaderEditing.cs"),
+          "unverified shader sources cannot establish editing metadata templates");
     const auto library_path = directory.path / "source-library";
     std::filesystem::create_directory(library_path);
     std::ofstream(library_path / "Main.shader")
@@ -1385,6 +1390,74 @@ void test_shader_metadata_comparison() {
     check(!report.render_state_differences.empty() && !report.common_parameter_differences.empty(),
           "missing passes fail both state and common-parameter coverage");
 }
+void test_locked_material_identity() {
+    Fixture fixture;
+    const std::string guid(32, 'b');
+    vrca::Asset shader;
+    shader.class_id = 48;
+    shader.object.path_id = 7;
+    shader.value = fixture.object(
+        "Base", {fixture.object("m_ParsedForm",
+                                {fixture.text("m_Name", "Hidden/Locked/Controlled/" + guid)})});
+    vrca::Asset material;
+    material.class_id = 21;
+    material.object.path_id = 8;
+    material.value = fixture.object(
+        "Base", {fixture.pointer("m_Shader", 7),
+                 fixture.array("stringTagMap",
+                               {fixture.object("data", {fixture.text("first", "AllLockedGUIDS"),
+                                                        fixture.text("second", guid)})})});
+    vrca::Inventory inventory;
+    vrca::AssetFile file;
+    file.member_path = "controlled";
+    file.assets = {shader, material};
+    inventory.files.push_back(file);
+    const auto recovered = vrca::recover_locked_material_guids(inventory);
+    check(recovered.size() == 1 && recovered.at({"controlled", 8}) == guid,
+          "corroborated material GUID preserves official relock identity");
+    auto changed = inventory;
+    changed.files[0].assets.push_back(material);
+    changed.files[0].assets.back().object.path_id = 9;
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "shared locked shaders cannot identify individual material GUIDs");
+    changed = inventory;
+    member(member(*changed.files[0].assets[1].value, "stringTagMap").children[0], "second").text =
+        guid + ',' + guid;
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "multiple optimizer owners remain unresolved");
+    changed = inventory;
+    auto& duplicate_tags = member(*changed.files[0].assets[1].value, "stringTagMap").children;
+    duplicate_tags.push_back(duplicate_tags.front());
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "duplicate identity tags cannot establish provenance");
+    changed = inventory;
+    member(member(*changed.files[0].assets[1].value, "stringTagMap").children[0], "second").text =
+        std::string(32, '0');
+    member(member(*changed.files[0].assets[0].value, "m_ParsedForm"), "m_Name").text =
+        "Hidden/Locked/Controlled/" + std::string(32, '0');
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "the null GUID cannot become an asset identity");
+    changed = inventory;
+    member(member(*changed.files[0].assets[0].value, "m_ParsedForm"), "m_Name").text =
+        "Hidden/Locked/Controlled/" + std::string(32, 'c');
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "stored tag and shader name must corroborate identity");
+    changed = inventory;
+    changed.files.push_back(file);
+    changed.files.back().member_path = "second";
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "cross-member material identity collisions remain unresolved");
+    changed = inventory;
+    changed.files.emplace_back();
+    auto& external_file = changed.files.back();
+    external_file.member_path = "second";
+    external_file.file.externals.emplace_back();
+    external_file.file.externals.back().path = "archive:/controlled";
+    external_file.assets.push_back(material);
+    member(member(*external_file.assets[0].value, "m_Shader"), "m_FileID").bits = 1;
+    check(vrca::recover_locked_material_guids(changed).empty(),
+          "an external material reference also makes locked shader ownership ambiguous");
+}
 } // namespace
 int main() {
     try {
@@ -1398,6 +1471,7 @@ int main() {
         test_prefab_root_names();
         test_mesh_cache_manifest();
         test_project_shader_policy();
+        test_locked_material_identity();
         test_publication();
         test_shader_byte_comparison();
         test_shader_variant_metadata();

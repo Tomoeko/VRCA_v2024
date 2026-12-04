@@ -3,6 +3,7 @@
 #include <string_view>
 
 namespace vrca::editor_resources {
+inline constexpr std::string_view shader_editing = R"VRCA_CODE(@VRCA_SHADER_EDITING_CS@)VRCA_CODE";
 inline constexpr std::string_view validation = R"VRCA_CODE(@VRCA_VALIDATION_CS@)VRCA_CODE";
 inline constexpr std::string_view shader_validation = R"VRCA_CODE(@VRCA_SHADER_VALIDATION_CS@)VRCA_CODE";
 inline constexpr std::string_view shader_filter = R"VRCA_CODE(@VRCA_SHADER_FILTER_CS@)VRCA_CODE";

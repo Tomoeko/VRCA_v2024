@@ -25,11 +25,12 @@ set(BUILD_TESTING ${_vrca_testing})
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     resources/UnityValidation.cs resources/ShaderValidation.cs resources/ShaderVariantFilter.cs
-    resources/ShaderInputValidation.cs resources/MeshCache.cs)
+    resources/ShaderInputValidation.cs resources/ShaderEditing.cs resources/MeshCache.cs)
 file(READ resources/UnityValidation.cs VRCA_VALIDATION_CS)
 file(READ resources/ShaderValidation.cs VRCA_SHADER_VALIDATION_CS)
 file(READ resources/ShaderVariantFilter.cs VRCA_SHADER_FILTER_CS)
 file(READ resources/ShaderInputValidation.cs VRCA_SHADER_INPUT_CS)
+file(READ resources/ShaderEditing.cs VRCA_SHADER_EDITING_CS)
 file(READ resources/MeshCache.cs VRCA_MESH_CACHE_CS)
 configure_file(resources/editor_resources.hpp.in generated/vrca_editor_resources.hpp @ONLY)
 
