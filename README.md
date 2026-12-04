@@ -70,8 +70,11 @@ accepted source to the actual compilation. Partial matches remain named dummies
 with original properties, settings and serialized bytes. A zero-program shader
 cannot establish a compilation claim.
 
-Exports retain supplied base libraries and Editor resources. Corroborated original
-material GUIDs preserve optimizer relock names. Compatible shader forks can restore
+Exports retain supplied base libraries and Editor resources. Recognized Thry
+inspectors receive Unity Editor API updates and legacy RGBA-packer constructor
+support; original source copies
+and adaptation hashes are retained. Corroborated original material GUIDs preserve
+optimizer relock names. Compatible shader forks can restore
 original property metadata after reverting an edit, guarded by fingerprints of
 the generated properties and shader body.
 

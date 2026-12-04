@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/shader_catalog.hpp"
+#include "vrca/shader_editor.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -296,6 +297,124 @@ Shader "Controlled/Discovery" {
         << "guid: 1234567890abcdef1234567890abcdef\n";
     reject([&] { (void)vrca::read_shader_library(directory.path); });
 }
+
+void test_editor_compatibility() {
+    const std::string original = R"drawer(// Controlled example notice.
+public class ThryRGBAPackerDrawer : MaterialPropertyDrawer {
+        public ThryRGBAPackerDrawer(string label1, string label2, string colorspace, string alphaIsTransparency) : this(label1, label2, null, null, colorspace, alphaIsTransparency)
+        {
+            _firstTextureIsRGB = true;
+        }
+
+}
+)drawer";
+    const auto adapted = vrca::restore_legacy_thry_drawers(original);
+    check(adapted != original && adapted.starts_with("// Controlled example notice.\n"),
+          "recognized drawer receives a compatibility adaptation and retains its notice");
+    check(adapted.find("ThryRGBAPackerDrawer(float firstTextureIsRGB") != adapted.npos &&
+              adapted.find("_firstTextureIsRGB = firstTextureIsRGB == 1;") != adapted.npos &&
+              adapted.find("sRGB == 1 ? \"sRGB\" : \"linear\"") != adapted.npos &&
+              adapted.find("IsTextureConfiguration") != adapted.npos,
+          "legacy flags and four-channel labels preserve their distinct settings");
+    check(vrca::restore_legacy_thry_drawers(adapted) == adapted,
+          "compatibility adaptation is idempotent");
+    const std::string bom = "\xef\xbb\xbf";
+    check(vrca::restore_legacy_thry_drawers(bom + original) == bom + adapted,
+          "the original UTF-8 byte-order mark is preserved");
+    check(vrca::restore_legacy_thry_drawers(original + original) == original + original,
+          "ambiguous drawer declarations are left unchanged");
+    check(vrca::restore_legacy_thry_drawers("class DifferentDrawer {}") ==
+              "class DifferentDrawer {}",
+          "unrelated editor source is unchanged");
+    auto unrecognized = original;
+    unrecognized.replace(unrecognized.find("_firstTextureIsRGB = true;"),
+                         std::string("_firstTextureIsRGB = true;").size(), "ApplyCustomPolicy();");
+    check(vrca::restore_legacy_thry_drawers(unrecognized) == unrecognized,
+          "unrecognized constructor implementations are preserved");
+    std::string windows_original;
+    std::string windows_expected;
+    for (const char value : original) {
+        windows_original += value == '\n' ? "\r\n" : std::string(1, value);
+    }
+    for (const char value : adapted) {
+        windows_expected += value == '\n' ? "\r\n" : std::string(1, value);
+    }
+    check(vrca::restore_legacy_thry_drawers(windows_original) == windows_expected,
+          "Windows line endings are preserved exactly");
+    Directory input;
+    Directory output;
+    const std::string path = "Assets/_PoiyomiShaders/Scripts/ThryEditor/Editor/Drawers.cs";
+    std::filesystem::create_directories((input.path / path).parent_path());
+    std::ofstream(input.path / path) << original;
+    std::ofstream(input.path / "LICENSE.txt") << "Controlled example license\n";
+    std::ofstream(input.path / "Main.shader")
+        << "Shader \"Controlled/Editor\" { Properties {} SubShader { Pass {} } }\n";
+    vrca::Node name_node{.name = "m_Name"};
+    vrca::Node props_node{.name = "m_Props"};
+    vrca::Node info_node{.name = "m_PropInfo"};
+    vrca::Node parsed_node{.name = "m_ParsedForm"};
+    vrca::Value name_value{
+        .node = &name_node, .kind = vrca::ValueKind::string, .text = "Controlled/Editor"};
+    vrca::Value properties{.node = &props_node, .kind = vrca::ValueKind::array};
+    vrca::Value info{.node = &info_node, .children = {properties}};
+    vrca::Value parsed{.node = &parsed_node, .children = {name_value, info}};
+    vrca::Asset shader;
+    shader.class_id = 48;
+    shader.object.path_id = 37;
+    shader.value = vrca::Value{.children = {parsed}};
+    vrca::Inventory inventory;
+    inventory.source_hash = vrca::sha256(text("controlled-editor-input"));
+    inventory.files.emplace_back();
+    inventory.files[0].member_path = "CAB-controlled-editor";
+    inventory.files[0].assets.push_back(shader);
+    const auto plan = vrca::install_shader_inputs(inventory, {input.path}, output.path);
+    check(vrca::read_file(input.path / path) == text(original), "source package remains immutable");
+    check(vrca::read_file(output.path / path) == text(adapted), "installed drawer is adapted");
+    const auto backup =
+        "Assets/ShaderInputs/EditorOriginals/" + vrca::sha256(text(original)) + ".cs.txt";
+    check(vrca::read_file(output.path / backup) == text(original), "original source is retained");
+    check(plan.provenance_json.find(vrca::sha256(text(adapted))) != std::string::npos &&
+              plan.provenance_json.find(backup) != std::string::npos,
+          "provenance binds both source identities and the retained original");
+    Directory collision;
+    std::filesystem::create_directories((collision.path / backup).parent_path());
+    std::ofstream(collision.path / backup) << "Existing content";
+    reject([&] { (void)vrca::install_shader_inputs(inventory, {input.path}, collision.path); });
+    check(vrca::read_file(collision.path / backup) == text("Existing content") &&
+              vrca::read_file(collision.path / path) == text(original),
+          "backup collisions preserve existing content and leave the editor source unadapted");
+}
+
+void test_editor_api_compatibility() {
+    const std::string prefix = "Assets/Controlled/ThryEditor/Editor/";
+    const std::string gradient =
+        "class GradientEditor : EditorWindow { private void DiscardChanges() {} "
+        "void Reset() { DiscardChanges(); } }";
+    const auto renamed = vrca::adapt_thry_editor(prefix + "GradiantEditor.cs", gradient);
+    check(renamed.find("DiscardChanges()") == renamed.npos &&
+              renamed.find("private void DiscardGradientChanges()") != renamed.npos,
+          "gradient reset keeps its private implementation without hiding EditorWindow API");
+    const std::string web =
+        "class WebHelper { if (request.isHttpError || request.isNetworkError) {} }";
+    const auto modern = vrca::adapt_thry_editor(prefix + "HelperWeb.cs", web);
+    check(modern.find("UnityWebRequest.Result.ProtocolError") != modern.npos &&
+              modern.find("UnityWebRequest.Result.ConnectionError") != modern.npos &&
+              modern.find("#else") != modern.npos,
+          "web errors retain both original categories and older Unity compatibility");
+    const std::string optimizer =
+        "class ShaderOptimizer { const bool DEBUG_IF_DEF_REMOVAL = false; }";
+    const auto debug = vrca::adapt_thry_editor(prefix + "ShaderOptimizer.cs", optimizer);
+    check(debug == "class ShaderOptimizer { static readonly bool DEBUG_IF_DEF_REMOVAL = false; }",
+          "debug branches remain disabled without constant unreachable-code diagnostics");
+    check(vrca::adapt_thry_editor(prefix + "GradiantEditor.cs", renamed) == renamed &&
+              vrca::adapt_thry_editor(prefix + "HelperWeb.cs", modern) == modern &&
+              vrca::adapt_thry_editor(prefix + "ShaderOptimizer.cs", debug) == debug,
+          "editor API adaptations are idempotent");
+    check(vrca::adapt_thry_editor("Assets/Other/ShaderOptimizer.cs", optimizer) == optimizer &&
+              vrca::adapt_thry_editor(prefix + "ShaderOptimizer.cs", optimizer + optimizer) ==
+                  optimizer + optimizer,
+          "unrelated paths and ambiguous bodies remain unchanged");
+}
 } // namespace
 int main() {
     try {
@@ -304,6 +423,8 @@ int main() {
         test_unity_package();
         test_directory();
         test_declarations();
+        test_editor_compatibility();
+        test_editor_api_compatibility();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

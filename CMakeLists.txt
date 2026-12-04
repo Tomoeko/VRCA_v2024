@@ -55,6 +55,7 @@ add_library(vrca_core
     src/shader_export.cpp
     src/shader_input.cpp
     src/shader_catalog.cpp
+    src/shader_editor.cpp
     src/shader_workflow.cpp
     src/mesh_cache.cpp
     src/shaders.cpp)

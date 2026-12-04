@@ -2,6 +2,7 @@
 #include "vrca/shader_catalog.hpp"
 #include "vrca/project.hpp"
 #include "vrca/publication.hpp"
+#include "vrca/shader_editor.hpp"
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -460,6 +461,51 @@ ShaderInputPlan install_shader_inputs(const Inventory& inventory,
     }
     std::sort(plan.installed_paths.begin(), plan.installed_paths.end());
     provenance << "],\"editor_adaptations\":[";
+    bool adaptation_written = false;
+    const auto installed_paths = plan.installed_paths;
+    for (const auto& path : installed_paths) {
+        if (path.find("/ThryEditor/Editor/") == path.npos || !path.ends_with(".cs")) {
+            continue;
+        }
+        const auto original = read_file(validation_project / path);
+        const auto adapted = adapt_thry_editor(path, bytes_text(original));
+        if (adapted == bytes_text(original)) {
+            continue;
+        }
+        const auto original_hash = sha256(original);
+        const auto backup = "Assets/ShaderInputs/EditorOriginals/" + original_hash + ".cs.txt";
+        std::filesystem::create_directories((validation_project / backup).parent_path());
+        const auto backup_path = validation_project / backup;
+        if (std::filesystem::exists(backup_path)) {
+            if (read_file(backup_path) != original) {
+                throw Error("shader editor original copy collides with supplied content");
+            }
+        } else {
+            std::ofstream retained(backup_path, std::ios::binary);
+            retained.exceptions(std::ios::failbit | std::ios::badbit);
+            retained.write(reinterpret_cast<const char*>(original.data()),
+                           std::streamsize(original.size()));
+        }
+        auto output = std::ofstream(validation_project / path, std::ios::binary);
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output << adapted;
+        if (std::find(plan.installed_paths.begin(), plan.installed_paths.end(), backup) ==
+            plan.installed_paths.end()) {
+            plan.installed_paths.push_back(backup);
+        }
+        if (adaptation_written) {
+            provenance << ',';
+        }
+        const auto adapted_bytes =
+            ByteView(reinterpret_cast<const std::uint8_t*>(adapted.data()), adapted.size());
+        provenance << "{\"path\":" << json_string(path)
+                   << ",\"original_sha256\":" << json_string(original_hash)
+                   << ",\"installed_sha256\":" << json_string(sha256(adapted_bytes))
+                   << ",\"original_copy\":" << json_string(backup)
+                   << ",\"reason\":\"Thry Editor API and legacy drawer compatibility\"}";
+        adaptation_written = true;
+    }
+    std::sort(plan.installed_paths.begin(), plan.installed_paths.end());
     constexpr std::string_view migration_path = "Assets/lilToon/Editor/lilStartup.cs";
     if (hashes.contains(std::string(migration_path))) {
         const auto path = validation_project / migration_path;
@@ -471,6 +517,9 @@ ShaderInputPlan install_shader_inputs(const Inventory& inventory,
             std::ofstream output(path, std::ios::binary);
             output.exceptions(std::ios::failbit | std::ios::badbit);
             output << adapted;
+        }
+        if (adaptation_written) {
+            provenance << ',';
         }
         provenance << "{\"path\":" << json_string(migration_path)
                    << ",\"original_sha256\":" << json_string(sha256(original))
