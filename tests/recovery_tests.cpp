@@ -1063,6 +1063,20 @@ void test_animation_comparison() {
     check(equal && report.find("\"animation_fields_equal\":true") != report.npos &&
               report.find(identities.manifest_hash) != report.npos,
           "identical clip fields accept declared local reference relocation");
+    auto alias_source = source;
+    auto alias_rebuilt = rebuilt;
+    auto source_rate = fixture.real("m_SampleRate", 60);
+    fixture.nodes.back().type = "float";
+    auto rebuilt_rate = fixture.real("m_SampleRate", 60);
+    fixture.nodes.back().type = "float32";
+    member(*alias_source.files[0].assets[0].value, "m_SampleRate") = source_rate;
+    member(*alias_rebuilt[0].files[0].assets[0].value, "m_SampleRate") = rebuilt_rate;
+    std::ostringstream alias_report;
+    check(vrca::compare_animation_bundles(alias_report, alias_source, alias_rebuilt, identities),
+          "scalar type aliases compare by decoded kind, width, signedness and bits");
+    member(*alias_rebuilt[0].files[0].assets[0].value, "m_SampleRate").width = 8;
+    check(!vrca::compare_animation_bundles(alias_report, alias_source, alias_rebuilt, identities),
+          "scalar type aliases cannot hide a changed wire width");
     const auto changed_clip = [&](const std::function<void(Value&)>& change,
                                   std::string_view expected_path) {
         auto changed = rebuilt;
@@ -1101,6 +1115,14 @@ void test_animation_comparison() {
         },
         "genericBindings/0/script");
     changed_clip([](Value& value) { member(value, "m_Name").text += " Changed"; }, "m_Name");
+    changed_clip(
+        [&](Value& value) {
+            value.children.insert(value.children.begin(), fixture.integer("newControlledField", 0));
+            member(value, "m_SampleRate").bits ^= 1;
+        },
+        "m_SampleRate");
+    changed_clip([](Value& value) { std::swap(value.children.front(), value.children.back()); },
+                 "structure field names or ordering differ");
     changed_clip(
         [](Value& value) {
             member(member(value, "m_MuscleClip"), "m_StartTime").bits = 0x80000000U;
@@ -1181,7 +1203,11 @@ void test_animation_comparison() {
     reject([&] { (void)compare(dangling); });
     auto undeclared = rebuilt;
     undeclared[0].files[0].assets[1].container_paths.clear();
-    reject([&] { (void)compare(undeclared); });
+    const auto unresolved_result = compare(undeclared);
+    check(!unresolved_result.first &&
+              unresolved_result.second.find("reference has no declared source identity") !=
+                  std::string::npos,
+          "unresolved reference identity fails comparison while retaining the clip report");
     identities.source_hash = std::string(64, 'd');
     reject([&] { (void)compare(rebuilt); });
     identities.source_hash = source.source_hash;
