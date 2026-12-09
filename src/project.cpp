@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/project.hpp"
 #include "vrca/animation.hpp"
+#include "vrca/animation_cache.hpp"
 #include "vrca/controller.hpp"
 #include "vrca/mesh_cache.hpp"
 #include "vrca/name_references.hpp"
@@ -666,6 +667,7 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
               std::pair("VrcaShaderInputValidation.cs", editor_resources::shader_input_validation),
               std::pair("VrcaShaderEditing.cs", editor_resources::shader_editing),
               std::pair("VrcaMeshCache.cs", editor_resources::mesh_cache),
+              std::pair("VrcaAnimationCache.cs", editor_resources::animation_cache),
               std::pair("VrcaShaderVariantFilter.cs", editor_resources::shader_filter)}) {
             auto editor = output_file(staging / "Assets/Editor" / name);
             editor << source;
@@ -872,17 +874,20 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
             }
         }
         std::vector<MeshCacheLocation> mesh_caches;
+        std::vector<CacheAssetLocation> animation_caches;
         for (const auto& file : inventory.files) {
             for (const auto& asset : file.assets) {
-                if (asset.class_id == 43) {
+                if (asset.class_id == 43 || asset.class_id == 74) {
                     const auto& location =
                         context.locations.at({file.member_path, asset.object.path_id});
-                    mesh_caches.push_back(
+                    auto& caches = asset.class_id == 43 ? mesh_caches : animation_caches;
+                    caches.push_back(
                         {asset.object.path_id, location.path.generic_string(), location.guid});
                 }
             }
         }
         export_mesh_cache_support(inventory, staging, mesh_caches);
+        export_animation_cache_support(inventory, staging, animation_caches);
         for (std::size_t i = 0; i < bundle.members.size(); ++i) {
             auto raw =
                 output_file(staging / "Recovery/RuntimeSources" / (std::to_string(i) + ".bin"));

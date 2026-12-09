@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/animation.hpp"
+#include "vrca/animation_cache.hpp"
 #include "vrca/animation_compare.hpp"
 #include "vrca/controller.hpp"
 #include "vrca/controller_compare.hpp"
@@ -118,7 +119,8 @@ struct Fixture {
         result.class_id = 74;
         result.value = object(
             "Base",
-            {object(
+            {integer("m_MuscleClipSize", 0), integer("m_Legacy", 0),
+             object(
                  "m_MuscleClip",
                  {real("m_StartTime", 0), real("m_StopTime", 1),
                   object("m_Clip",
@@ -1273,6 +1275,83 @@ void test_mesh_cache_manifest() {
     auto duplicate = locations;
     duplicate.push_back(locations[0]);
     reject([&] { vrca::export_mesh_cache_support(inventory, directory.path, duplicate); });
+}
+void test_animation_cache_manifest() {
+    Fixture fixture;
+    TemporaryDirectory directory;
+    auto clip = fixture.clip(false);
+    clip.object.path_id = -3918047;
+    member(*clip.value, "m_MuscleClipSize").bits = 8192;
+    auto& muscle = member(*clip.value, "m_MuscleClip");
+    const auto transform = [&](std::string name, float translation) {
+        return fixture.object(
+            std::move(name),
+            {fixture.object("t", {fixture.real("x", translation), fixture.real("y", -0.0f),
+                                  fixture.real("z", 0.3125f)}),
+             fixture.object("q", {fixture.real("x", 0.125f), fixture.real("y", -0.25f),
+                                  fixture.real("z", 0.375f), fixture.real("w", 0.875f)}),
+             fixture.object("s",
+                            {fixture.real("x", 1), fixture.real("y", 1), fixture.real("z", 1)})});
+    };
+    muscle.children.push_back(transform("m_StartX", -1.75f));
+    muscle.children.push_back(transform("m_StopX", 2.625f));
+    vrca::Inventory inventory;
+    inventory.source_hash = std::string(64, '4');
+    inventory.files.resize(1);
+    inventory.files[0].assets.push_back(clip);
+    const std::string path = "Assets/Recovered/AnimationClip/Controlled Cache.anim";
+    std::filesystem::create_directories((directory.path / path).parent_path());
+    std::ofstream(directory.path / path) << "controlled editable animation\n";
+    std::ofstream(directory.path / (path + ".meta")) << "controlled metadata\n";
+    const std::vector<vrca::CacheAssetLocation> locations{
+        {clip.object.path_id, path, std::string(32, '5')}};
+    vrca::export_animation_cache_support(inventory, directory.path, locations);
+    reject([&] { vrca::export_animation_cache_support(inventory, directory.path, {}); });
+    const auto bytes = vrca::read_file(directory.path / "Recovery/animation-caches.json");
+    const std::string manifest(bytes.begin(), bytes.end());
+    check(manifest.find("\"range_bits\":[0,1065353216]") != manifest.npos &&
+              manifest.find("\"transform_bits\":[3219128320,2147483648,1050673152,") !=
+                  manifest.npos &&
+              manifest.find(vrca::sha256(vrca::read_file(directory.path / path))) !=
+                  manifest.npos &&
+              manifest.find(vrca::sha256(vrca::read_file(directory.path / (path + ".meta")))) !=
+                  manifest.npos,
+          "animation caches preserve signed zero and bind both editable asset and metadata");
+    auto changed = inventory;
+    member(*changed.files[0].assets[0].value, "m_MuscleClipSize").bits = 0;
+    vrca::export_animation_cache_support(changed, directory.path, locations);
+    const auto empty_bytes = vrca::read_file(directory.path / "Recovery/animation-caches.json");
+    const std::string empty(empty_bytes.begin(), empty_bytes.end());
+    check(empty.find("\"uncached_or_legacy_clips\":1,\"clips\":[]") != empty.npos,
+          "clips with no original runtime cache remain explicitly counted");
+    changed = inventory;
+    member(member(member(*changed.files[0].assets[0].value, "m_MuscleClip"), "m_StartX"), "q")
+        .children[0]
+        .width = 8;
+    reject([&] { vrca::export_animation_cache_support(changed, directory.path, locations); });
+    auto invalid_locations = locations;
+    invalid_locations.push_back(locations[0]);
+    reject([&] {
+        vrca::export_animation_cache_support(inventory, directory.path, invalid_locations);
+    });
+    for (const auto invalid_path : {"../outside.anim", "/tmp/outside.anim",
+                                    "Assets/Recovered/AnimationClip/../outside.anim"}) {
+        invalid_locations = locations;
+        invalid_locations[0].path = invalid_path;
+        reject([&] {
+            vrca::export_animation_cache_support(inventory, directory.path, invalid_locations);
+        });
+    }
+    invalid_locations = locations;
+    invalid_locations[0].guid = std::string(32, '0');
+    reject([&] {
+        vrca::export_animation_cache_support(inventory, directory.path, invalid_locations);
+    });
+    changed = inventory;
+    changed.files.push_back(changed.files[0]);
+    reject([&] { vrca::export_animation_cache_support(changed, directory.path, locations); });
+    std::filesystem::remove(directory.path / (path + ".meta"));
+    reject([&] { vrca::export_animation_cache_support(inventory, directory.path, locations); });
 }
 void test_prefab_root_names() {
     for (int scenario = 0; scenario < 3; ++scenario) {
@@ -2519,6 +2598,7 @@ int main() {
         test_name_reference_inputs();
         test_project_identities();
         test_mesh_cache_manifest();
+        test_animation_cache_manifest();
         test_project_shader_policy();
         test_locked_material_identity();
         test_publication();

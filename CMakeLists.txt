@@ -25,13 +25,15 @@ set(BUILD_TESTING ${_vrca_testing})
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     resources/UnityValidation.cs resources/ShaderValidation.cs resources/ShaderVariantFilter.cs
-    resources/ShaderInputValidation.cs resources/ShaderEditing.cs resources/MeshCache.cs)
+    resources/ShaderInputValidation.cs resources/ShaderEditing.cs resources/MeshCache.cs
+    resources/AnimationCache.cs)
 file(READ resources/UnityValidation.cs VRCA_VALIDATION_CS)
 file(READ resources/ShaderValidation.cs VRCA_SHADER_VALIDATION_CS)
 file(READ resources/ShaderVariantFilter.cs VRCA_SHADER_FILTER_CS)
 file(READ resources/ShaderInputValidation.cs VRCA_SHADER_INPUT_CS)
 file(READ resources/ShaderEditing.cs VRCA_SHADER_EDITING_CS)
 file(READ resources/MeshCache.cs VRCA_MESH_CACHE_CS)
+file(READ resources/AnimationCache.cs VRCA_ANIMATION_CACHE_CS)
 configure_file(resources/editor_resources.hpp.in generated/vrca_editor_resources.hpp @ONLY)
 
 add_library(vrca_core
@@ -44,6 +46,7 @@ add_library(vrca_core
     src/inventory.cpp
     src/animation.cpp
     src/animation_compare.cpp
+    src/animation_cache.cpp
     src/animation_hash.cpp
     src/controller.cpp
     src/controller_compare.cpp
@@ -60,6 +63,7 @@ add_library(vrca_core
     src/shader_editor.cpp
     src/shader_workflow.cpp
     src/mesh_cache.cpp
+    src/cache_support.cpp
     src/shaders.cpp)
 add_dependencies(vrca_core vrca_cache_resources)
 target_compile_features(vrca_core PUBLIC cxx_std_20)

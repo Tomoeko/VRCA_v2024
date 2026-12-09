@@ -9,4 +9,5 @@ inline constexpr std::string_view shader_validation = R"VRCA_CODE(@VRCA_SHADER_V
 inline constexpr std::string_view shader_filter = R"VRCA_CODE(@VRCA_SHADER_FILTER_CS@)VRCA_CODE";
 inline constexpr std::string_view shader_input_validation = R"VRCA_CODE(@VRCA_SHADER_INPUT_CS@)VRCA_CODE";
 inline constexpr std::string_view mesh_cache = R"VRCA_CODE(@VRCA_MESH_CACHE_CS@)VRCA_CODE";
+inline constexpr std::string_view animation_cache = R"VRCA_CODE(@VRCA_ANIMATION_CACHE_CS@)VRCA_CODE";
 } // namespace vrca::editor_resources

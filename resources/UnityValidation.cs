@@ -99,6 +99,7 @@ public static class VrcaValidation
         File.WriteAllLines(Path.Combine(destination, "inputs.txt"), paths);
         var build = new AssetBundleBuild {assetBundleName = "avatar", assetNames = paths};
         VrcaMeshCache.Restore();
+        VrcaAnimationCache.Restore();
         VrcaShaderVariantFilter.Begin(paths.Where(path => path.EndsWith(".shader", StringComparison.Ordinal)).ToArray(),
             "Validation/AvatarBundles-variants.jsonl");
         try
@@ -157,6 +158,7 @@ public static class VrcaValidation
 
     public static void BuildControllers()
     {
+        VrcaShaderValidation.ConfigureWindowsPlayer();
         Inspect();
         var paths = AssetPaths().Where(path => path.EndsWith(".controller", StringComparison.Ordinal)).ToArray();
         Directory.CreateDirectory("ControllerBundles");
@@ -174,9 +176,10 @@ public static class VrcaValidation
                         && dependency.StartsWith("Assets/Recovered/", StringComparison.Ordinal)))
                     .OrderBy(dependency => dependency, StringComparer.Ordinal).ToArray()
             };
+            VrcaAnimationCache.Restore();
             if (BuildPipeline.BuildAssetBundles(directory, new[] { build },
                 BuildAssetBundleOptions.UncompressedAssetBundle | BuildAssetBundleOptions.ForceRebuildAssetBundle,
-                BuildTarget.StandaloneOSX) == null)
+                BuildTarget.StandaloneWindows64) == null)
                 throw new InvalidDataException("Controller bundle build failed: " + path);
             var bundle = AssetBundle.LoadFromFile(directory + "/controller");
             if (bundle == null)
