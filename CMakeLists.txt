@@ -43,6 +43,7 @@ add_library(vrca_core
     src/value.cpp
     src/inventory.cpp
     src/animation.cpp
+    src/animation_compare.cpp
     src/animation_hash.cpp
     src/controller.cpp
     src/controller_compare.cpp

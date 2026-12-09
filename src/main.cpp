@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/animation.hpp"
+#include "vrca/animation_compare.hpp"
 #include "vrca/controller_compare.hpp"
 #include "vrca/inventory.hpp"
 #include "vrca/project.hpp"
@@ -29,6 +30,8 @@ static int run(int argc, char** argv) {
                "EXECUTABLE] [--reference-input FOLDER_OR_ARCHIVE ...] [--preserve-name-ids]\n"
                "  vrca compare-controllers SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] "
                "[--project DIRECTORY]\n"
+               "  vrca compare-animations SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] "
+               "--project DIRECTORY\n"
                "  vrca compare-shaders SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] [--project "
                "DIRECTORY]\n\n"
                "Inspection reports stored member/container paths and hierarchy paths separately.\n"
@@ -40,7 +43,8 @@ static int run(int argc, char** argv) {
         throw vrca::Error("missing bundle path");
     }
     const std::string_view command = argv[1];
-    if (command == "compare-controllers" || command == "compare-shaders") {
+    if (command == "compare-controllers" || command == "compare-shaders" ||
+        command == "compare-animations") {
         std::vector<vrca::Bundle> rebuilt_bundles;
         std::vector<vrca::Inventory> rebuilt;
         std::filesystem::path project;
@@ -59,6 +63,9 @@ static int run(int argc, char** argv) {
         if (rebuilt.empty()) {
             throw vrca::Error(std::string(command) + " requires --rebuilt BUNDLE");
         }
+        if (command == "compare-animations" && project.empty()) {
+            throw vrca::Error("compare-animations requires --project DIRECTORY");
+        }
         const auto bytes = vrca::read_file(argv[2]);
         const auto bundle = vrca::read_bundle(bytes);
         const auto source = vrca::inspect_bundle(bundle, vrca::sha256(bytes));
@@ -66,12 +73,16 @@ static int run(int argc, char** argv) {
             project.empty() ? std::optional<vrca::ProjectIdentities>{}
                             : vrca::read_project_identities(
                                   project / "Recovery/asset-identities.tsv", source.source_hash);
-        const bool equal =
-            command == "compare-shaders"
-                ? vrca::compare_shader_bundles(std::cout, source, rebuilt,
-                                               identities ? &*identities : nullptr)
-                : vrca::compare_controller_bundles(std::cout, source, rebuilt,
-                                                   identities ? &*identities : nullptr);
+        bool equal = false;
+        if (command == "compare-animations") {
+            equal = vrca::compare_animation_bundles(std::cout, source, rebuilt, *identities);
+        } else if (command == "compare-shaders") {
+            equal = vrca::compare_shader_bundles(std::cout, source, rebuilt,
+                                                 identities ? &*identities : nullptr);
+        } else {
+            equal = vrca::compare_controller_bundles(std::cout, source, rebuilt,
+                                                     identities ? &*identities : nullptr);
+        }
         return equal ? 0 : 3;
     }
     if (command != "inspect" && command != "object" && command != "convert" &&

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/animation.hpp"
+#include "vrca/animation_compare.hpp"
 #include "vrca/controller.hpp"
 #include "vrca/controller_compare.hpp"
 #include "vrca/mesh_cache.hpp"
@@ -1016,6 +1017,178 @@ void test_controller_comparison() {
           "changed behaviour assignment is detected");
     rebuilt.front().files.front().assets.front().container_paths.clear();
     reject([&] { (void)vrca::compare_controller_bundles(negative, source, rebuilt); });
+}
+void test_animation_comparison() {
+    Fixture fixture;
+    auto clip = fixture.clip(false);
+    clip.object.path_id = -734019;
+    clip.name = "Controlled Motion";
+    clip.value->children.push_back(fixture.text("m_Name", clip.name));
+    clip.value->children.push_back(fixture.real("m_SampleRate", 60));
+    auto& source_script =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    member(source_script, "script") = fixture.pointer("script", 8195);
+    vrca::Asset script;
+    script.class_id = 115;
+    script.object.path_id = 8195;
+    vrca::Inventory source;
+    source.source_hash = std::string(64, 'a');
+    source.files.resize(1);
+    source.files[0].assets = {clip, script};
+
+    clip.object.path_id = 2791;
+    clip.container_paths = {"Assets/Recovered/AnimationClip/Controlled Motion.anim"};
+    auto& target_script =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    member(target_script, "script") = fixture.pointer("script", 9158);
+    script.object.path_id = 9158;
+    script.container_paths = {"Assets/Recovered/MonoScript/Controlled.cs"};
+    std::vector<vrca::Inventory> rebuilt(1);
+    rebuilt[0].source_hash = std::string(64, 'b');
+    rebuilt[0].files.resize(1);
+    rebuilt[0].files[0].assets = {clip, script};
+    vrca::ProjectIdentities identities;
+    identities.source_hash = source.source_hash;
+    identities.manifest_hash = std::string(64, 'c');
+    identities.paths.emplace("assets/recovered/animationclip/controlled motion.anim",
+                             vrca::ProjectAssetIdentity{-734019, 74});
+    identities.paths.emplace("assets/recovered/monoscript/controlled.cs",
+                             vrca::ProjectAssetIdentity{8195, 115});
+    const auto compare = [&](const std::vector<vrca::Inventory>& candidate) {
+        std::ostringstream output;
+        const bool equal = vrca::compare_animation_bundles(output, source, candidate, identities);
+        return std::pair(equal, output.str());
+    };
+    auto [equal, report] = compare(rebuilt);
+    check(equal && report.find("\"animation_fields_equal\":true") != report.npos &&
+              report.find(identities.manifest_hash) != report.npos,
+          "identical clip fields accept declared local reference relocation");
+    const auto changed_clip = [&](const std::function<void(Value&)>& change,
+                                  std::string_view expected_path) {
+        auto changed = rebuilt;
+        change(*changed[0].files[0].assets[0].value);
+        const auto result = compare(changed);
+        check(!result.first && result.second.find(expected_path) != std::string::npos,
+              "changed clip field must fail with its field path");
+    };
+    changed_clip([](Value& value) { member(value, "m_SampleRate").bits ^= 1; }, "m_SampleRate");
+    changed_clip(
+        [](Value& value) { member(member(value, "m_MuscleClip"), "m_StopTime").bits ^= 1; },
+        "m_StopTime");
+    changed_clip(
+        [](Value& value) {
+            auto& dense = member(member(member(member(value, "m_MuscleClip"), "m_Clip"), "data"),
+                                 "m_DenseClip");
+            member(dense, "m_FrameCount").bits = 1;
+            member(dense, "m_SampleArray").children.push_back(member(dense, "m_BeginTime"));
+        },
+        "m_DenseClip/m_SampleArray");
+    changed_clip(
+        [](Value& value) {
+            member(member(member(value, "m_ClipBindingConstant"), "genericBindings").children[0],
+                   "attribute")
+                .bits ^= 1;
+        },
+        "genericBindings/0/attribute");
+    changed_clip(
+        [](Value& value) {
+            member(
+                member(
+                    member(member(value, "m_ClipBindingConstant"), "genericBindings").children[0],
+                    "script"),
+                "m_PathID")
+                .bits = 0;
+        },
+        "genericBindings/0/script");
+    changed_clip([](Value& value) { member(value, "m_Name").text += " Changed"; }, "m_Name");
+    changed_clip(
+        [](Value& value) {
+            member(member(value, "m_MuscleClip"), "m_StartTime").bits = 0x80000000U;
+        },
+        "m_StartTime");
+    auto nan_source = source;
+    auto nan_rebuilt = rebuilt;
+    member(*nan_source.files[0].assets[0].value, "m_SampleRate").bits = 0x7fc00017;
+    member(*nan_rebuilt[0].files[0].assets[0].value, "m_SampleRate").bits = 0x7fc00017;
+    std::ostringstream nan_report;
+    check(vrca::compare_animation_bundles(nan_report, nan_source, nan_rebuilt, identities),
+          "identical serialized NaN payloads compare by bits");
+    member(*nan_rebuilt[0].files[0].assets[0].value, "m_SampleRate").bits ^= 1;
+    check(!vrca::compare_animation_bundles(nan_report, nan_source, nan_rebuilt, identities),
+          "changed serialized NaN payload must fail comparison");
+
+    const std::array<std::uint8_t, 3> first_bytes{0, 17, 255};
+    const std::array<std::uint8_t, 3> second_bytes{0, 18, 255};
+    auto byte_source = source;
+    auto byte_rebuilt = rebuilt;
+    auto raw = fixture.value("controlledPayload", ValueKind::bytes);
+    raw.bytes = first_bytes;
+    byte_source.files[0].assets[0].value->children.push_back(raw);
+    byte_rebuilt[0].files[0].assets[0].value->children.push_back(raw);
+    std::ostringstream byte_report;
+    check(vrca::compare_animation_bundles(byte_report, byte_source, byte_rebuilt, identities),
+          "identical byte fields pass comparison");
+    auto& byte_field = member(*byte_rebuilt[0].files[0].assets[0].value, "controlledPayload");
+    byte_field.bytes = second_bytes;
+    check(!vrca::compare_animation_bundles(byte_report, byte_source, byte_rebuilt, identities),
+          "changed byte fields must fail comparison");
+    byte_field.bytes = vrca::ByteView(first_bytes).first(2);
+    check(!vrca::compare_animation_bundles(byte_report, byte_source, byte_rebuilt, identities),
+          "truncated byte fields must fail comparison");
+
+    auto external_source = source;
+    auto external_rebuilt = rebuilt;
+    external_source.files[0].file.externals = {{std::string(32, 'e'), 3, "shared/controlled"}};
+    external_rebuilt[0].files[0].file.externals = {{std::string(32, 'f'), 3, "shared/other"},
+                                                   {std::string(32, 'e'), 3, "shared/controlled"}};
+    const auto binding_script = [](Value& value) -> Value& {
+        return member(member(member(value, "m_ClipBindingConstant"), "genericBindings").children[0],
+                      "script");
+    };
+    auto& first_pointer = binding_script(*external_source.files[0].assets[0].value);
+    member(first_pointer, "m_FileID").bits = 1;
+    auto& second_pointer = binding_script(*external_rebuilt[0].files[0].assets[0].value);
+    member(second_pointer, "m_FileID").bits = 2;
+    member(second_pointer, "m_PathID").bits = 8195;
+    std::ostringstream external_report;
+    check(vrca::compare_animation_bundles(external_report, external_source, external_rebuilt,
+                                          identities),
+          "external file table reordering preserves declared reference identity");
+    member(second_pointer, "m_FileID").bits = 1;
+    check(!vrca::compare_animation_bundles(external_report, external_source, external_rebuilt,
+                                           identities),
+          "changed external reference must fail comparison");
+    member(second_pointer, "m_FileID").bits = 3;
+    reject([&] {
+        (void)vrca::compare_animation_bundles(external_report, external_source, external_rebuilt,
+                                              identities);
+    });
+
+    auto missing = rebuilt;
+    missing[0].files[0].assets.erase(missing[0].files[0].assets.begin());
+    const auto missing_result = compare(missing);
+    check(!missing_result.first && missing_result.second.find("clip is missing") != report.npos,
+          "missing clips cannot pass comparison");
+    auto extra = rebuilt;
+    extra[0].files[0].assets.push_back(clip);
+    extra[0].files[0].assets.back().object.path_id = 2792;
+    extra[0].files[0].assets.back().container_paths.clear();
+    check(!compare(extra).first, "additional undeclared clips cannot pass comparison");
+    extra[0].files[0].assets.back().container_paths = clip.container_paths;
+    reject([&] { (void)compare(extra); });
+    auto dangling = rebuilt;
+    dangling[0].files[0].assets.pop_back();
+    reject([&] { (void)compare(dangling); });
+    auto undeclared = rebuilt;
+    undeclared[0].files[0].assets[1].container_paths.clear();
+    reject([&] { (void)compare(undeclared); });
+    identities.source_hash = std::string(64, 'd');
+    reject([&] { (void)compare(rebuilt); });
+    identities.source_hash = source.source_hash;
+    auto incomplete = rebuilt;
+    incomplete[0].failed_objects = 1;
+    reject([&] { (void)compare(incomplete); });
+    reject([&] { (void)compare({}); });
 }
 struct TemporaryDirectory {
     std::filesystem::path path;
@@ -2312,6 +2485,7 @@ int main() {
         test_animation_aliases();
         test_builtin_references();
         test_controller_comparison();
+        test_animation_comparison();
         test_prefab_root_names();
         test_project_names();
         test_nested_animator_paths();
