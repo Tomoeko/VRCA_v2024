@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/bundle.hpp"
 #include "unity_common_bridge.h"
+extern "C" {
+#include "common/relative_path.h"
+}
 #include <algorithm>
 #include <set>
 
@@ -21,6 +24,40 @@ ByteView Bundle::view(const BundleMember& member) const {
     }
     return ByteView(payload).subspan(static_cast<std::size_t>(member.offset),
                                      static_cast<std::size_t>(member.size));
+}
+ByteView streamed_resource(const Bundle& bundle, std::string_view source, std::uint64_t offset,
+                           std::uint64_t size) {
+    const bool archive = source.starts_with("archive:/");
+    auto path = archive ? source.substr(9) : source;
+    if (path.size() > 4096 || path.find(':') != path.npos ||
+        common_relative_path_validate_utf8(path.data(), path.size()).status !=
+            COMMON_RELATIVE_PATH_OK) {
+        throw Error("invalid streamed resource path");
+    }
+    if (archive) {
+        const auto separator = path.find('/');
+        if (separator == path.npos) {
+            throw Error("archive resource path has no member identity");
+        }
+        path.remove_prefix(separator + 1);
+    }
+    const BundleMember* selected = nullptr;
+    for (const auto& member : bundle.members) {
+        if (member.path == path) {
+            if (selected || (member.flags & 4U) != 0) {
+                throw Error("ambiguous or serialized streamed resource member");
+            }
+            selected = &member;
+        }
+    }
+    if (!selected) {
+        throw Error("missing streamed resource member: " + std::string(path));
+    }
+    const auto bytes = bundle.view(*selected);
+    if (offset > bytes.size() || size > bytes.size() - offset) {
+        throw Error("streamed resource range exceeds member");
+    }
+    return bytes.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(size));
 }
 Bundle read_bundle(ByteView bytes) {
     Reader header(bytes, true);

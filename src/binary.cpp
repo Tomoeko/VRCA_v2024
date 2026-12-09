@@ -127,6 +127,7 @@ std::string json_string(std::string_view text) {
     return result + '"';
 }
 bool supported_engine(std::string_view version) {
-    return version == "2022.3.6f1" || version == "2022.3.22f1" || version == "2022.3.22f1-DWR";
+    return version == "2019.4.31f1" || version == "2022.3.6f1" || version == "2022.3.22f1" ||
+           version == "2022.3.22f1-DWR" || version == "2022.3.22f1-DWRL";
 }
 } // namespace vrca

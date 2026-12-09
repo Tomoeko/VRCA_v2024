@@ -22,7 +22,10 @@ const char* vrca_process_status_name(int status) {
 }
 
 VrcaSchema* vrca_schema_read(const uint8_t* bytes, size_t size, size_t* position, int has_tree,
-                             int reference_type, int big_endian) {
+                             int reference_type, int big_endian, uint32_t format_version) {
+    if (format_version != 21U && format_version != 22U) {
+        return NULL;
+    }
     VrcaSchema* schema = calloc(1, sizeof(*schema));
     if (!schema) {
         return NULL;
@@ -31,7 +34,8 @@ VrcaSchema* vrca_schema_read(const uint8_t* bytes, size_t size, size_t* position
     stream_init(&stream, bytes, size);
     stream_set_endian(&stream, big_endian != 0);
     if (!stream_seek(&stream, *position) ||
-        !typetree_read_type(&schema->type, &stream, 22, has_tree != 0, reference_type != 0)) {
+        !typetree_read_type_ex(&schema->type, &stream, format_version, has_tree != 0,
+            reference_type != 0, TYPETREE_SCHEMA_ALLOW_MANAGED_REGISTRY)) {
         vrca_schema_free(schema);
         return NULL;
     }
@@ -51,6 +55,10 @@ int32_t vrca_schema_class_id(const VrcaSchema* schema) {
 }
 uint16_t vrca_schema_script_index(const VrcaSchema* schema) {
     return schema->type.script_type_index;
+}
+VrcaReferenceIdentity vrca_schema_reference_identity(const VrcaSchema* schema) {
+    return (VrcaReferenceIdentity){schema->type.ref_class_name,
+        schema->type.ref_namespace, schema->type.ref_asm_name};
 }
 size_t vrca_schema_node_count(const VrcaSchema* schema) {
     return (size_t)schema->type.node_count;
@@ -125,7 +133,16 @@ struct VrcaShaderArchive {
 static VrcaSchema* read_shader_value(const uint8_t* file, size_t file_size, size_t schema_offset,
                                      const uint8_t* object, size_t object_size, int big_endian,
                                      TypeTreeValue* value, char diagnostic[256]) {
-    VrcaSchema* schema = vrca_schema_read(file, file_size, &schema_offset, 1, 0, big_endian);
+    ByteStream header;
+    uint32_t format_version;
+    stream_init(&header, file, file_size);
+    stream_set_endian(&header, true);
+    if (!stream_seek(&header, 8) || !stream_read_uint32(&header, &format_version)) {
+        snprintf(diagnostic, 256, "serialized header is truncated");
+        return NULL;
+    }
+    VrcaSchema* schema =
+        vrca_schema_read(file, file_size, &schema_offset, 1, 0, big_endian, format_version);
     if (!schema) {
         snprintf(diagnostic, 256, "schema read failed");
         return NULL;

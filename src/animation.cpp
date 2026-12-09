@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/animation.hpp"
 #include "animation_names.hpp"
+#include "vrca/name_references.hpp"
 #include "vrca/unity_yaml.hpp"
 #include <algorithm>
 #include <bit>
@@ -39,8 +40,100 @@ static void add_name(std::map<std::uint32_t, std::string>& names, std::uint32_t 
     }
     names.emplace(hash, std::move(name));
 }
-AnimationNames collect_animation_names(const AssetFile& file) {
+static void collect_field_names(const Value& value, const std::string& path,
+                                const std::set<std::uint32_t>& wanted,
+                                std::map<std::uint32_t, std::string>& names) {
+    if (path.size() > 4096) {
+        throw Error("animation property path exceeds limit");
+    }
+    if (!path.empty()) {
+        const auto hash = unity_crc32(path);
+        if (wanted.contains(hash)) {
+            add_name(names, hash, path);
+        }
+    }
+    if (as_pptr(value)) {
+        return;
+    }
+    const auto* array = value.array();
+    if (array && array->kind == ValueKind::array) {
+        for (std::size_t i = 0; i < array->children.size(); ++i) {
+            collect_field_names(array->children[i], path + ".Array.data[" + std::to_string(i) + "]",
+                                wanted, names);
+        }
+    } else if (value.kind == ValueKind::structure) {
+        for (const auto& child : value.children) {
+            collect_field_names(child,
+                                path.empty() ? child.node->name : path + '.' + child.node->name,
+                                wanted, names);
+        }
+    }
+}
+static void add_material_property(AnimationNames& names, std::string_view property,
+                                  const std::set<std::uint32_t>& wanted) {
+    const auto hash = unity_crc32(property) & 0x0fffffffU;
+    const auto add = [&](std::uint32_t attribute, std::string suffix) {
+        if (wanted.contains(attribute)) {
+            add_name(names.material_properties, attribute,
+                     "material." + std::string(property) + suffix);
+        }
+    };
+    add(hash | 0x80000000U, "");
+    constexpr std::string_view vector_axes = "xyzw";
+    constexpr std::string_view color_axes = "rgba";
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        add(hash | (i << 28), "." + std::string(1, vector_axes[i]));
+        add(hash | 0x40000000U | (i << 28), "." + std::string(1, color_axes[i]));
+    }
+}
+std::vector<ScopedAnimationPath> animator_relative_paths(const AssetFile& file) {
+    std::map<std::int64_t, const Asset*> game_objects;
+    std::multimap<std::string_view, const Asset*> hierarchy;
+    for (const auto& asset : file.assets) {
+        if (asset.class_id == 1 && !asset.hierarchy_path.empty()) {
+            if (!game_objects.emplace(asset.object.path_id, &asset).second) {
+                throw Error("duplicate GameObject identity in animation hierarchy");
+            }
+            hierarchy.emplace(asset.hierarchy_path, &asset);
+        }
+    }
+    std::set<std::int64_t> visited_hosts;
+    std::vector<ScopedAnimationPath> paths;
+    std::size_t path_bytes = 0;
+    for (const auto& asset : file.assets) {
+        if (asset.class_id != 95 || !asset.value) {
+            continue;
+        }
+        const auto owner = as_pptr(field(*asset.value, "m_GameObject"));
+        if (!owner || owner->file_id || !game_objects.contains(owner->path_id)) {
+            throw Error("unresolved Animator host in animation hierarchy");
+        }
+        const auto& host = *game_objects.at(owner->path_id);
+        if (!visited_hosts.insert(owner->path_id).second ||
+            host.hierarchy_path.find('/') == std::string::npos) {
+            continue;
+        }
+        const auto prefix = host.hierarchy_path + '/';
+        for (auto descendant = hierarchy.lower_bound(prefix);
+             descendant != hierarchy.end() && descendant->first.starts_with(prefix); ++descendant) {
+            if (descendant->second->root_game_object != host.root_game_object) {
+                continue;
+            }
+            const auto relative = descendant->first.substr(prefix.size());
+            constexpr std::size_t kMaxPaths = 1'000'000;
+            constexpr std::size_t kMaxPathBytes = 64 * 1024 * 1024;
+            if (paths.size() == kMaxPaths || relative.size() > kMaxPathBytes - path_bytes) {
+                throw Error("Animator hierarchy path domain exceeds limit");
+            }
+            path_bytes += relative.size();
+            paths.push_back({descendant->first, host.hierarchy_path, relative});
+        }
+    }
+    return paths;
+}
+AnimationNames collect_animation_names(const AssetFile& file, const NameReferences* references) {
     AnimationNames names;
+    names.source_engine = file.file.engine_version;
     names.paths.emplace(0, "");
     for (const auto& asset : file.assets) {
         if (!asset.value) {
@@ -61,6 +154,23 @@ AnimationNames collect_animation_names(const AssetFile& file) {
                 }
             }
         }
+        if (asset.class_id == 90) {
+            if (const auto* table = asset.value->find("m_TOS")) {
+                for (const auto& pair : array_values(*table)) {
+                    const auto hash = std::uint32_t(field(pair, "first").bits);
+                    const auto& name = field(pair, "second").text;
+                    if (unity_crc32(name) == hash) {
+                        add_name(names.paths, hash, name);
+                    }
+                }
+            }
+        }
+        if (asset.class_id == 319) {
+            for (const auto& element : array_values(field(*asset.value, "m_Elements"))) {
+                const auto path = field(element, "m_Path").string();
+                add_name(names.paths, unity_crc32(path), std::string(path));
+            }
+        }
         if (asset.class_id == 43) {
             for (const auto& channel :
                  array_values(field(field(*asset.value, "m_Shapes"), "channels"))) {
@@ -73,8 +183,125 @@ AnimationNames collect_animation_names(const AssetFile& file) {
             }
         }
     }
+    for (const auto& path : animator_relative_paths(file)) {
+        add_name(names.paths, unity_crc32(path.relative_path), std::string(path.relative_path));
+    }
     for (const auto property : {"m_IsActive", "m_Enabled"}) {
         add_name(names.properties, unity_crc32(property), property);
+    }
+    std::map<std::int32_t, std::set<std::uint32_t>> wanted_properties;
+    std::set<std::uint32_t> wanted_material_properties;
+    for (const auto& asset : file.assets) {
+        if (asset.class_id != 74 || !asset.value) {
+            continue;
+        }
+        const auto& bindings =
+            array_values(field(field(*asset.value, "m_ClipBindingConstant"), "genericBindings"));
+        for (const auto& binding : bindings) {
+            const auto hash = std::uint32_t(field(binding, "attribute").bits);
+            const auto class_id = std::int32_t(field(binding, "typeID").bits);
+            const auto custom = field(binding, "customType").integer();
+            if ((custom == 0 || custom == 24) && class_id != 4 &&
+                !names.properties.contains(hash)) {
+                wanted_properties[class_id].insert(hash);
+            }
+            if (field(binding, "customType").integer() == 22) {
+                wanted_material_properties.insert(hash);
+            }
+        }
+    }
+    std::size_t wanted_count = wanted_material_properties.size();
+    if (wanted_count > 65536) {
+        throw Error("animation property domain exceeds limit");
+    }
+    for (const auto& [class_id, properties] : wanted_properties) {
+        (void)class_id;
+        wanted_count += properties.size();
+        if (wanted_count > 65536) {
+            throw Error("animation property domain exceeds limit");
+        }
+    }
+    if (!wanted_properties.empty()) {
+        for (const auto& asset : file.assets) {
+            const auto wanted = wanted_properties.find(asset.class_id);
+            if (wanted != wanted_properties.end() && asset.value) {
+                collect_field_names(*asset.value, "", wanted->second, names.properties);
+            }
+        }
+    }
+    if (const auto collider = wanted_properties.find(65); collider != wanted_properties.end()) {
+        // Runtime clips can retain BoxCollider bindings after the component is stripped.
+        for (const auto property : {"m_IsTrigger", "m_Center.x", "m_Center.y", "m_Center.z",
+                                    "m_Size.x", "m_Size.y", "m_Size.z"}) {
+            const auto hash = unity_crc32(property);
+            if (collider->second.contains(hash)) {
+                add_name(names.properties, hash, property);
+            }
+        }
+    }
+    if (!wanted_material_properties.empty()) {
+        for (const auto& asset : file.assets) {
+            if (!asset.value) {
+                continue;
+            }
+            if (asset.class_id == 21) {
+                const auto& saved = field(*asset.value, "m_SavedProperties");
+                for (const auto table : {"m_Floats", "m_Ints", "m_Colors", "m_TexEnvs"}) {
+                    const auto* entries = saved.find(table);
+                    if (!entries) {
+                        continue;
+                    }
+                    for (const auto& pair : array_values(*entries)) {
+                        const auto property = field(pair, "first").string();
+                        add_material_property(names, property, wanted_material_properties);
+                        if (table == std::string_view("m_TexEnvs")) {
+                            add_material_property(names, std::string(property) + "_ST",
+                                                  wanted_material_properties);
+                        }
+                    }
+                }
+            } else if (asset.class_id == 48) {
+                const auto& parsed = field(*asset.value, "m_ParsedForm");
+                const auto& properties = field(field(parsed, "m_PropInfo"), "m_Props");
+                for (const auto& property : array_values(properties)) {
+                    const auto name = field(property, "m_Name").string();
+                    add_material_property(names, name, wanted_material_properties);
+                    if (field(property, "m_Type").integer() == 4) {
+                        add_material_property(names, std::string(name) + "_ST",
+                                              wanted_material_properties);
+                    }
+                }
+                for (const auto& subshader : array_values(field(parsed, "m_SubShaders"))) {
+                    for (const auto& pass : array_values(field(subshader, "m_Passes"))) {
+                        for (const auto& pair : array_values(field(pass, "m_NameIndices"))) {
+                            add_material_property(names, field(pair, "first").string(),
+                                                  wanted_material_properties);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (references && !wanted_material_properties.empty()) {
+        auto unresolved = wanted_material_properties;
+        for (const auto& [hash, name] : names.material_properties) {
+            (void)name;
+            unresolved.erase(hash);
+        }
+        for (const auto& [identifier, origins] : references->shader_identifiers) {
+            (void)origins;
+            add_material_property(names, identifier, unresolved);
+        }
+        for (const auto& [identifier, origins] : references->texture_transforms) {
+            (void)origins;
+            add_material_property(names, identifier, unresolved);
+        }
+        for (const auto hash : unresolved) {
+            if (const auto found = names.material_properties.find(hash);
+                found != names.material_properties.end()) {
+                names.referenced_material_properties.emplace(hash, found->second);
+            }
+        }
     }
     return names;
 }
@@ -101,6 +328,17 @@ static std::string muscle_name(std::uint32_t index) {
         const auto finger = (index - 97) % 20;
         return std::string(side) + std::string(fingers[finger / 4]) + '.' +
                std::string(components[finger % 4]);
+    }
+    if (index < 200) {
+        constexpr std::string_view bones[] = {
+            "Spine",         "Chest",        "UpperChest",    "Neck",          "Head",
+            "LeftUpperLeg",  "LeftLowerLeg", "LeftFoot",      "LeftToes",      "RightUpperLeg",
+            "RightLowerLeg", "RightFoot",    "RightToes",     "LeftShoulder",  "LeftUpperArm",
+            "LeftLowerArm",  "LeftHand",     "RightShoulder", "RightUpperArm", "RightLowerArm",
+            "RightHand"};
+        constexpr std::string_view axes = "xyz";
+        const auto offset = index - 137;
+        return std::string(bones[offset / 3]) + "TDOF." + axes[offset % 3];
     }
     throw Error("unsupported humanoid translation-DOF index " + std::to_string(index));
 }
@@ -206,10 +444,29 @@ static float recover_incoming_slope(const PolynomialKey& left, const PolynomialK
     }
     return derivative;
 }
-static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
+struct DecodedChannels {
+    std::vector<AnimationChannel> curves;
+    std::vector<std::optional<float>> initial_values;
+};
+static float discrete_value(std::uint32_t bits) {
+    // Unity evaluates discrete float slots as integer bits. A numeric cast changes the value.
+    const auto value = std::bit_cast<float>(bits);
+    (void)unity_float(bits, 4);
+    return value;
+}
+static DecodedChannels decode_channels(const Value& muscle,
+                                       const std::set<std::size_t>& integer_channels) {
     const auto& clip = field(field(muscle, "m_Clip"), "data");
     const auto& streamed = field(clip, "m_StreamedClip");
-    const auto stream_count = field(streamed, "curveCount").integer();
+    const auto& curve_count = field(streamed, "curveCount");
+    auto stream_count = curve_count.integer();
+    if (const auto* discrete = streamed.find("discreteCurveCount")) {
+        if (curve_count.width != 2 || discrete->width != 2 || discrete->integer() < 0 ||
+            discrete->integer() > 65535 || stream_count < 0 || stream_count > 65535) {
+            throw Error("invalid split streamed channel counts");
+        }
+        stream_count += discrete->integer();
+    }
     const auto& dense = field(clip, "m_DenseClip");
     const auto dense_count = field(dense, "m_CurveCount").integer();
     const auto& constants = array_values(field(field(clip, "m_ConstantClip"), "data"));
@@ -219,10 +476,11 @@ static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
     }
     std::vector<AnimationChannel> channels(std::size_t(stream_count + dense_count) +
                                            constants.size());
+    std::vector<std::optional<float>> initial_values(channels.size());
     std::vector<std::vector<PolynomialKey>> polynomials{std::size_t(stream_count)};
     const auto& words = array_values(field(streamed, "data"));
     std::size_t cursor = 0;
-    bool terminated = false;
+    bool terminated = words.empty() && stream_count == 0;
     float previous_time = -std::numeric_limits<float>::infinity();
     while (cursor < words.size()) {
         if (words.size() - cursor < 2) {
@@ -248,13 +506,30 @@ static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
                 throw Error("invalid or duplicate streamed curve index");
             }
             PolynomialKey key{time, {}};
-            for (auto& coefficient : key.coefficients) {
-                coefficient = std::bit_cast<float>(std::uint32_t(words[cursor++].bits));
-                if (!std::isfinite(coefficient)) {
+            for (std::size_t coefficient_index = 0; coefficient_index < 4; ++coefficient_index) {
+                auto& coefficient = key.coefficients[coefficient_index];
+                const auto bits = std::uint32_t(words[cursor++].bits);
+                coefficient = integer_channels.contains(channel) && coefficient_index == 3
+                                  ? discrete_value(bits)
+                                  : std::bit_cast<float>(bits);
+                if (coefficient_index == 3) {
+                    (void)unity_float(bits, 4);
+                } else if (!std::isfinite(coefficient)) {
                     throw Error("nonfinite streamed coefficient");
                 }
+                if (integer_channels.contains(channel) && coefficient_index < 3 &&
+                    coefficient != 0) {
+                    throw Error("integer streamed key has nonzero polynomial coefficients");
+                }
             }
-            if (time != -std::numeric_limits<float>::max()) {
+            if (!std::isfinite(key.coefficients[3]) &&
+                (key.coefficients[0] != 0 || key.coefficients[1] != 0 ||
+                 key.coefficients[2] != 0)) {
+                throw Error("nonfinite streamed value requires a constant segment");
+            }
+            if (time == -std::numeric_limits<float>::max()) {
+                initial_values[channel] = key.coefficients[3];
+            } else {
                 polynomials[channel].push_back(key);
             }
         }
@@ -268,9 +543,18 @@ static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
             const auto& key = source[i];
             AnimationKey recovered{key.time, key.coefficients[3], key.coefficients[2],
                                    key.coefficients[2]};
-            if (i != 0) {
+            if (i != 0 && !integer_channels.contains(channel)) {
                 const auto& prior = source[i - 1];
-                recovered.in_slope = recover_incoming_slope(prior, key);
+                if (!std::isfinite(prior.coefficients[3]) || !std::isfinite(key.coefficients[3])) {
+                    if (prior.coefficients[0] != 0 || prior.coefficients[1] != 0 ||
+                        prior.coefficients[2] != 0) {
+                        throw Error("nonfinite animation boundary has a nonconstant segment");
+                    }
+                    channels[channel].back().out_slope = std::numeric_limits<float>::infinity();
+                    recovered.in_slope = std::numeric_limits<float>::infinity();
+                } else {
+                    recovered.in_slope = recover_incoming_slope(prior, key);
+                }
                 if (prior.coefficients[0] == 0 && prior.coefficients[1] == 0 &&
                     prior.coefficients[2] == 0 && prior.coefficients[3] != key.coefficients[3]) {
                     channels[channel].back().out_slope = std::numeric_limits<float>::infinity();
@@ -278,9 +562,6 @@ static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
                 }
             }
             channels[channel].push_back(recovered);
-        }
-        if (channels[channel].empty()) {
-            throw Error("streamed channel has no finite key");
         }
     }
     const auto frames = field(dense, "m_FrameCount").integer();
@@ -297,13 +578,16 @@ static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
     for (std::size_t channel = 0; channel < std::size_t(dense_count); ++channel) {
         auto& keys = channels[std::size_t(stream_count) + channel];
         for (std::size_t frame = 0; frame < std::size_t(frames); ++frame) {
-            const auto value = number(samples[frame * std::size_t(dense_count) + channel]);
+            const auto& sample = samples[frame * std::size_t(dense_count) + channel];
+            const bool integer = integer_channels.contains(std::size_t(stream_count) + channel);
+            const auto value =
+                integer ? discrete_value(std::uint32_t(sample.bits)) : number(sample);
             if (!std::isfinite(value)) {
                 throw Error("nonfinite dense sample");
             }
-            const auto in_slope = frame == 0 ? 0 : (value - keys.back().value) * rate;
+            const auto in_slope = frame == 0 || integer ? 0 : (value - keys.back().value) * rate;
             const auto out_slope =
-                frame + 1 == std::size_t(frames)
+                frame + 1 == std::size_t(frames) || integer
                     ? 0
                     : (number(samples[(frame + 1) * std::size_t(dense_count) + channel]) - value) *
                           rate;
@@ -317,60 +601,82 @@ static std::vector<AnimationChannel> decode_channels(const Value& muscle) {
     }
     for (std::size_t i = 0; i < constants.size(); ++i) {
         auto& keys = channels[std::size_t(stream_count + dense_count) + i];
-        if (!std::isfinite(number(constants[i]))) {
-            throw Error("nonfinite constant sample");
-        }
-        keys.push_back({start, number(constants[i]), 0, 0});
+        const auto value = integer_channels.contains(std::size_t(stream_count + dense_count) + i)
+                               ? discrete_value(std::uint32_t(constants[i].bits))
+                               : number(constants[i]);
+        (void)unity_float(value);
+        keys.push_back({start, value, 0, 0});
         if (stop > start) {
-            keys.push_back({stop, number(constants[i]), 0, 0});
+            keys.push_back({stop, value, 0, 0});
         }
     }
-    return channels;
+    return {std::move(channels), std::move(initial_values)};
+}
+static std::pair<std::size_t, AnimationStorage> binding_layout(const Value& binding) {
+    if (field(binding, "typeID").integer() != 4) {
+        return {1, AnimationStorage::floating};
+    }
+    switch (field(binding, "attribute").integer()) {
+    case 1:
+        return {3, AnimationStorage::position};
+    case 2:
+        return {4, AnimationStorage::rotation};
+    case 3:
+        return {3, AnimationStorage::scale};
+    case 4:
+        return {3, AnimationStorage::euler};
+    default:
+        throw Error("unsupported transform animation attribute");
+    }
 }
 AnimationRecovery recover_animation(const Asset& clip, const AnimationNames& names) {
     if (!clip.value || clip.class_id != 74) {
         throw Error("animation recovery requires decoded AnimationClip");
     }
     AnimationRecovery result;
-    const auto channels = decode_channels(field(*clip.value, "m_MuscleClip"));
+    const auto& muscle = field(*clip.value, "m_MuscleClip");
     const auto& bindings =
         array_values(field(field(*clip.value, "m_ClipBindingConstant"), "genericBindings"));
+    std::set<std::size_t> integer_channels;
+    std::size_t binding_channels = 0;
+    for (const auto& binding : bindings) {
+        const auto [width, storage] = binding_layout(binding);
+        const auto* integer = binding.find("isIntCurve");
+        if (integer && integer->integer() != 0) {
+            if (storage != AnimationStorage::floating ||
+                field(binding, "isPPtrCurve").integer() != 0) {
+                throw Error("integer binding has an incompatible curve type");
+            }
+            integer_channels.insert(binding_channels);
+        }
+        if (binding_channels > 196608 - width) {
+            throw Error("animation binding channel count exceeds limit");
+        }
+        binding_channels += width;
+    }
+    const auto decoded = decode_channels(muscle, integer_channels);
+    const auto& channels = decoded.curves;
     std::size_t channel_index = 0;
     for (const auto& binding : bindings) {
-        if (field(binding, "isPPtrCurve").integer() != 0 ||
-            field(binding, "isIntCurve").integer() != 0) {
-            throw Error("PPtr and integer animation channels are not yet supported");
+        const auto* integer_curve = binding.find("isIntCurve");
+        if (!integer_curve && names.source_engine != "2019.4.31f1") {
+            throw Error("missing animation field: isIntCurve");
+        }
+        const bool pointer_curve = field(binding, "isPPtrCurve").integer() != 0;
+        if (const auto* managed_curve = binding.find("isSerializeReferenceCurve");
+            managed_curve && managed_curve->integer() != 0) {
+            throw Error("managed reference animation channels are not yet supported");
         }
         const auto script = as_pptr(field(binding, "script"));
-        if (script && script->path_id != 0) {
-            throw Error("script animation channels are not yet supported");
-        }
         const auto class_id = std::int32_t(field(binding, "typeID").bits);
+        if (!script || (script->path_id != 0 && class_id != 114)) {
+            throw Error("invalid script animation binding type");
+        }
         const auto custom = field(binding, "customType").integer();
         const auto attribute = std::uint32_t(field(binding, "attribute").bits);
-        std::size_t width = 1;
-        AnimationStorage storage = AnimationStorage::floating;
-        if (class_id == 4) {
-            switch (attribute) {
-            case 1:
-                width = 3;
-                storage = AnimationStorage::position;
-                break;
-            case 2:
-                width = 4;
-                storage = AnimationStorage::rotation;
-                break;
-            case 3:
-                width = 3;
-                storage = AnimationStorage::scale;
-                break;
-            case 4:
-                width = 3;
-                storage = AnimationStorage::euler;
-                break;
-            default:
-                throw Error("unsupported transform animation attribute");
-            }
+        const auto [width, storage] = binding_layout(binding);
+        if (class_id == 4 && pointer_curve) {
+            throw Error("transform binding cannot be an object reference curve");
         }
         if (width > channels.size() - std::min(channel_index, channels.size())) {
             throw Error("binding channels exceed clip");
@@ -382,26 +688,76 @@ AnimationRecovery recover_animation(const Asset& clip, const AnimationNames& nam
                                          AnimationAliasKind::transform_path, aliases);
             curve.class_id = class_id;
             curve.storage = storage;
+            curve.script = *script;
+            curve.integer = integer_curve && integer_curve->integer() != 0;
             if (class_id == 95 && custom == 8) {
                 curve.attribute = muscle_name(attribute);
             } else if (class_id == 137 && custom == 20) {
                 curve.attribute =
                     "blendShape." + lookup_or_alias(names.blend_shapes, attribute,
                                                     AnimationAliasKind::blend_shape, aliases);
-            } else if (class_id == 1773428102 && custom == 35) {
-                if (attribute == 0xfffffff7U) {
+            } else if ((class_id == 1773428102 && custom == 35) ||
+                       (class_id == 1818360608 && custom == 31) ||
+                       (class_id == 1818360609 && custom == 32)) {
+                const bool parent = custom == 35;
+                if (attribute == (parent ? 0xfffffff0U : 0xfffffff3U)) {
+                    curve.attribute = "m_Weight";
+                } else if (attribute == (parent ? 0xfffffff7U : 0xfffffffaU)) {
                     curve.attribute = "m_Active";
-                } else if ((attribute & 15) == 15) {
+                } else if ((attribute & 15) == (parent ? 15U : 12U) && attribute < 0xfffffff0U) {
                     curve.attribute =
                         "m_Sources.Array.data[" + std::to_string(attribute >> 4) + "].weight";
                 } else {
-                    throw Error("unsupported ParentConstraint animation attribute");
+                    throw Error("unsupported constraint animation attribute");
                 }
+            } else if (custom == 21 && pointer_curve) {
+                curve.attribute = "m_Materials.Array.data[" + std::to_string(attribute) + "]";
+            } else if (custom == 22) {
+                curve.attribute = lookup(names.material_properties, attribute, "material property");
             } else if (class_id != 4) {
                 curve.attribute = lookup(names.properties, attribute, "property");
             }
-            for (std::size_t i = 0; i < width; ++i) {
-                curve.channels.push_back(channels[channel_index + i]);
+            if (pointer_curve) {
+                curve.storage = AnimationStorage::object_reference;
+                const auto& mapping = array_values(
+                    field(field(*clip.value, "m_ClipBindingConstant"), "pptrCurveMapping"));
+                const auto add_key = [&](float time, float value) {
+                    if (!std::isfinite(value) || value < 0 || std::trunc(value) != value ||
+                        double(value) >= double(mapping.size())) {
+                        throw Error("object animation mapping index is out of range");
+                    }
+                    const auto pointer = as_pptr(mapping[static_cast<std::size_t>(value)]);
+                    if (!pointer) {
+                        throw Error("object animation mapping is not a reference");
+                    }
+                    curve.object_keys.push_back({time, *pointer});
+                };
+                const auto& source = channels[channel_index];
+                const auto start = number(field(muscle, "m_StartTime"));
+                if (decoded.initial_values[channel_index] &&
+                    (source.empty() || source.front().time > start)) {
+                    add_key(start, *decoded.initial_values[channel_index]);
+                }
+                for (const auto& key : source) {
+                    add_key(key.time, key.value);
+                }
+                if (curve.object_keys.empty()) {
+                    throw Error("object animation curve has no key");
+                }
+            } else {
+                for (std::size_t i = 0; i < width; ++i) {
+                    auto channel = channels[channel_index + i];
+                    const auto start = number(field(muscle, "m_StartTime"));
+                    if (curve.integer && decoded.initial_values[channel_index + i] &&
+                        (channel.empty() || channel.front().time > start)) {
+                        channel.insert(channel.begin(),
+                                       {start, *decoded.initial_values[channel_index + i], 0, 0});
+                    }
+                    if (channel.empty()) {
+                        throw Error("streamed channel has no finite key");
+                    }
+                    curve.channels.push_back(std::move(channel));
+                }
             }
             result.curves.push_back(std::move(curve));
             for (auto& alias : aliases) {
@@ -438,10 +794,29 @@ static void component_yaml(std::ostream& output, const AnimationCurve& curve, st
     output << '}';
 }
 void write_animation_curves(std::ostream& output, const AnimationRecovery& recovery,
-                            AnimationStorage storage) {
+                            AnimationStorage storage, const AnimationReference& reference) {
     bool found = false;
     for (const auto& curve : recovery.curves) {
         if (curve.storage != storage) {
+            continue;
+        }
+        if (storage == AnimationStorage::object_reference) {
+            if (!reference || curve.object_keys.empty()) {
+                throw Error("object animation curve requires keys and a reference writer");
+            }
+            if (!found) {
+                output << '\n';
+                found = true;
+            }
+            output << "  - curve:\n";
+            for (const auto& key : curve.object_keys) {
+                output << "    - time: " << unity_float(key.time)
+                       << "\n      value: " << reference(key.value) << '\n';
+            }
+            output << "    attribute: " << json_string(curve.attribute)
+                   << "\n    path: " << json_string(curve.path)
+                   << "\n    classID: " << curve.class_id
+                   << "\n    script: " << reference(curve.script) << '\n';
             continue;
         }
         for (std::size_t channel = 1; channel < curve.channels.size(); ++channel) {
@@ -489,8 +864,16 @@ void write_animation_curves(std::ostream& output, const AnimationRecovery& recov
                << json_string(curve.path) << '\n';
         if (storage == AnimationStorage::floating) {
             output << "    attribute: " << json_string(curve.attribute)
-                   << "\n    classID: " << curve.class_id
-                   << "\n    script: {fileID: 0}\n    flags: 0\n";
+                   << "\n    classID: " << curve.class_id << "\n    script: ";
+            if (curve.script.path_id != 0) {
+                if (!reference) {
+                    throw Error("script animation curve requires a reference writer");
+                }
+                output << reference(curve.script);
+            } else {
+                output << "{fileID: 0}";
+            }
+            output << "\n    flags: " << (curve.integer ? 1 : 0) << '\n';
         }
     }
     if (!found) {

@@ -35,6 +35,7 @@ file(READ resources/MeshCache.cs VRCA_MESH_CACHE_CS)
 configure_file(resources/editor_resources.hpp.in generated/vrca_editor_resources.hpp @ONLY)
 
 add_library(vrca_core
+    src/name_references.cpp
     src/unity_common_bridge.c
     src/binary.cpp
     src/bundle.cpp
@@ -92,6 +93,9 @@ if(BUILD_TESTING)
     add_executable(vrca_core_tests tests/core_tests.cpp)
     target_link_libraries(vrca_core_tests PRIVATE vrca_core)
     add_test(NAME vrca_core_tests COMMAND vrca_core_tests)
+    add_executable(vrca_value_tests tests/value_tests.cpp)
+    target_link_libraries(vrca_value_tests PRIVATE vrca_core)
+    add_test(NAME vrca_value_tests COMMAND vrca_value_tests)
     add_executable(vrca_recovery_tests tests/recovery_tests.cpp)
     target_link_libraries(vrca_recovery_tests PRIVATE vrca_core)
     add_test(NAME vrca_recovery_tests COMMAND vrca_recovery_tests)
@@ -99,7 +103,7 @@ if(BUILD_TESTING)
     target_link_libraries(vrca_shader_input_tests PRIVATE vrca_core ZLIB::ZLIB)
     add_test(NAME vrca_shader_input_tests COMMAND vrca_shader_input_tests)
 endif()
-foreach(_vrca_target vrca vrca_core_tests vrca_recovery_tests vrca_shader_input_tests)
+foreach(_vrca_target vrca vrca_core_tests vrca_value_tests vrca_recovery_tests vrca_shader_input_tests)
     if(TARGET ${_vrca_target})
         if(MSVC)
             target_compile_options(${_vrca_target} PRIVATE /W4 /WX)

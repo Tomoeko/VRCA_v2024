@@ -4,7 +4,9 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <ostream>
+#include <tuple>
 
 namespace vrca {
 const Value* Value::find(std::string_view name) const {
@@ -50,13 +52,108 @@ static unsigned scalar_width(std::string_view type) {
     }
     return 0;
 }
+using ReferenceIdentity = std::tuple<std::string_view, std::string_view, std::string_view>;
+struct DecodeContext {
+    const SerializedFile& file;
+    DecodeLimits limits;
+    std::size_t budget;
+    bool indexed_references = false;
+    std::map<ReferenceIdentity, const Schema*> references;
+};
 static Value decode_node(const Schema& schema, std::size_t index, Reader& reader, std::size_t depth,
-                         std::size_t& budget) {
-    if (depth > 128 || budget == 0) {
-        throw Error("decoded value exceeds depth or element limit");
+                         DecodeContext& context, const Value* parent);
+static Value decode_reference_payload(const Node& node, Reader& reader, std::size_t depth,
+                                       DecodeContext& context, const Value* parent) {
+    if (!parent || parent->node->type != "ReferencedObject" || parent->children.size() != 2 ||
+        node.name != "data" || node.byte_size != 0 || node.type_flags != 0 ||
+        (node.meta_flags & 0x4000) != 0) {
+        throw Error("managed reference data has no supported registry row context");
     }
-    --budget;
+    const auto* rid = parent->find("rid");
+    const auto* type = parent->find("type");
+    const auto* class_name = type ? type->find("class") : nullptr;
+    const auto* namespace_name = type ? type->find("ns") : nullptr;
+    const auto* assembly_name = type ? type->find("asm") : nullptr;
+    if (!rid || rid->kind != ValueKind::integer || rid->width != 8 || !type ||
+        type->node->type != "ReferencedManagedType" || type->children.size() != 3 ||
+        !class_name || !namespace_name || !assembly_name) {
+        throw Error("managed reference row has no complete identity");
+    }
+    const ReferenceIdentity identity{class_name->string(), namespace_name->string(),
+                                     assembly_name->string()};
+    Value result;
+    result.node = &node;
+    if (!context.indexed_references) {
+        for (const auto& schema : context.file.reference_schemas) {
+            const ReferenceIdentity key{schema.reference_class, schema.reference_namespace,
+                                        schema.reference_assembly};
+            const auto [found, unique] = context.references.emplace(key, &schema);
+            if (!unique) {
+                found->second = nullptr;
+            }
+        }
+        context.indexed_references = true;
+    }
+    if (identity == ReferenceIdentity{"", "", ""}) {
+        if (rid->bits != std::uint64_t(-2) || context.references.contains(identity)) {
+            throw Error("empty managed reference identity has an unsupported RID or type");
+        }
+        return result;
+    }
+    if (identity == ReferenceIdentity{"Terminus", "UnityEngine.DMAT", "FAKE_ASM"}) {
+        throw Error("managed registry terminators are unsupported");
+    }
+    const auto found = context.references.find(identity);
+    if (found == context.references.end() || !found->second) {
+        throw Error("managed reference type is missing or ambiguous");
+    }
+    const auto& schema = *found->second;
+    if (schema.nodes.size() < 2 || schema.nodes.front().level != 0 ||
+        schema.nodes.front().end != schema.nodes.size()) {
+        throw Error("managed reference type has no root schema");
+    }
+    const auto end = schema.nodes.front().end;
+    for (std::size_t child = 1; child < end; child = schema.nodes.at(child).end) {
+        const auto& field = schema.nodes.at(child);
+        if (field.end <= child || field.end > end) {
+            throw Error("managed reference type has an invalid child boundary");
+        }
+        if (field.type_flags & 4) {
+            if (field.type_flags != 4 || field.type != "ManagedReferencesRegistry" ||
+                field.name != "references" || field.level != 1 || field.end != end) {
+                throw Error("managed reference type has an unsupported registry boundary");
+            }
+            break;
+        }
+        result.children.push_back(decode_node(schema, child, reader, depth + 1, context, &result));
+    }
+    return result;
+}
+static Value decode_node(const Schema& schema, std::size_t index, Reader& reader, std::size_t depth,
+                         DecodeContext& context, const Value* parent) {
+    if (depth > context.limits.max_depth) {
+        throw Error("decoded value exceeds depth limit");
+    }
+    if (context.budget == 0) {
+        throw Error("decoded value exceeds element limit");
+    }
+    --context.budget;
     const auto& node = schema.nodes.at(index);
+    if (node.type == "ReferencedObjectData") {
+        return decode_reference_payload(node, reader, depth, context, parent);
+    }
+    if (node.type == "ManagedReferencesRegistry") {
+        if (node.type_flags != 4 || node.level != 1 || node.name != "references" ||
+            node.end != schema.nodes.front().end || index + 1 >= node.end ||
+            schema.nodes[index + 1].name != "version" ||
+            schema.nodes[index + 1].type != "int") {
+            throw Error("unsupported managed registry schema boundary");
+        }
+        auto preview = reader;
+        if (preview.uint_value(4) != 2) {
+            throw Error("unsupported managed registry version");
+        }
+    }
     Value value;
     value.node = &node;
     value.width = scalar_width(node.type);
@@ -79,7 +176,7 @@ static Value decode_node(const Schema& schema, std::size_t index, Reader& reader
             value.kind = ValueKind::bytes;
             value.bytes = reader.take(count);
         } else {
-            if (count > budget ||
+            if (count > context.budget ||
                 (element.byte_size > 0 &&
                  count > reader.remaining() / static_cast<std::size_t>(element.byte_size))) {
                 throw Error("array count exceeds remaining bytes or value budget");
@@ -87,7 +184,7 @@ static Value decode_node(const Schema& schema, std::size_t index, Reader& reader
             value.children.reserve(count);
             for (std::size_t i = 0; i < count; ++i) {
                 value.children.push_back(
-                    decode_node(schema, element_index, reader, depth + 1, budget));
+                    decode_node(schema, element_index, reader, depth + 1, context, &value));
             }
         }
     } else if (value.width != 0) {
@@ -103,7 +200,7 @@ static Value decode_node(const Schema& schema, std::size_t index, Reader& reader
         }
     } else if (node.end > index + 1) {
         for (std::size_t child = index + 1; child < node.end; child = schema.nodes[child].end) {
-            value.children.push_back(decode_node(schema, child, reader, depth + 1, budget));
+            value.children.push_back(decode_node(schema, child, reader, depth + 1, context, &value));
         }
     } else if (node.byte_size == 0) {
         value.kind = ValueKind::structure;
@@ -115,14 +212,17 @@ static Value decode_node(const Schema& schema, std::size_t index, Reader& reader
     }
     return value;
 }
-Value decode_object(const SerializedFile& file, const Object& object) {
+Value decode_object(const SerializedFile& file, const Object& object, DecodeLimits limits) {
+    if (limits.max_depth > 128) {
+        throw Error("decoded depth policy exceeds supported limit");
+    }
     const auto& schema = file.schemas.at(object.type_index);
     if (schema.nodes.empty()) {
         throw Error("no embedded TypeTree for class " + std::to_string(schema.class_id));
     }
     Reader reader(file.bytes.subspan(object.offset, object.size), file.big_endian, object.offset);
-    std::size_t budget = 4'194'304;
-    auto value = decode_node(schema, 0, reader, 0, budget);
+    DecodeContext context{file, limits, limits.max_values, false, {}};
+    auto value = decode_node(schema, 0, reader, 0, context, nullptr);
     if (reader.remaining() != 0) {
         throw Error("object has " + std::to_string(reader.remaining()) + " unconsumed bytes");
     }

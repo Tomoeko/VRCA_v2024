@@ -94,8 +94,14 @@ std::vector<ShaderVariant> metadata_rows(const Asset& asset) {
         const auto& passes = array(field(subshaders[subshader], "m_Passes"));
         for (std::size_t pass = 0; pass < passes.size(); ++pass) {
             const auto* platforms = field(passes[pass], "m_Platforms").array();
-            if (!platforms || platforms->kind != ValueKind::bytes || platforms->bytes.size() != 1 ||
-                platforms->bytes.front() != 4) {
+            const auto* pass_type = passes[pass].find("m_Type");
+            const bool d3d11 = platforms && platforms->kind == ValueKind::bytes &&
+                               platforms->bytes.size() == 1 && platforms->bytes.front() == 4;
+            const bool programless_pass =
+                platforms && platforms->kind == ValueKind::bytes && platforms->bytes.empty() &&
+                pass_type && pass_type->kind == ValueKind::integer && pass_type->width == 4 &&
+                (pass_type->integer() == 1 || pass_type->integer() == 2);
+            if (!d3d11 && !programless_pass) {
                 throw Error("shader byte comparison requires a D3D11-only pass platform plane");
             }
             for (std::size_t stage = 0; stage < std::size(stages); ++stage) {
@@ -108,6 +114,9 @@ std::vector<ShaderVariant> metadata_rows(const Asset& asset) {
                 for (std::size_t tier = 0; tier < groups.size(); ++tier) {
                     const auto& variants = array(groups[tier]);
                     const auto& parameter_indices = array(parameters[tier]);
+                    if (programless_pass && !variants.empty()) {
+                        throw Error("programless pass cannot own compiled programs");
+                    }
                     if (variants.size() != parameter_indices.size()) {
                         throw Error("shader parameter references do not match variant rows");
                     }
@@ -245,20 +254,17 @@ std::vector<ShaderVariant> shader_variant_metadata(const Asset& asset) {
     return metadata_rows(asset);
 }
 void write_shader_variant_rules(std::ostream& output, const Inventory& inventory,
-                                const std::map<std::int64_t, std::string>& shader_guids) {
+                                const std::map<std::int64_t, std::string>& shader_guids,
+                                const std::set<std::int64_t>& dummy_shaders) {
     output << "{\"schema\":\"vrca.shader-variants\",\"version\":1,\"source_sha256\":"
            << json_string(inventory.source_hash) << ",\"shaders\":[";
     bool first = true;
+    std::map<std::int64_t, std::pair<std::string, std::string>> unresolved;
     for (const auto& file : inventory.files) {
         for (const auto& asset : file.assets) {
             if (asset.class_id != 48) {
                 continue;
             }
-            if (!first) {
-                output << ',';
-            }
-            first = false;
-            const auto rows = metadata_rows(asset);
             const auto found = shader_guids.find(asset.object.path_id);
             const auto guid = found == shader_guids.end()
                                   ? source_asset_guid(inventory.source_hash, file.member_path,
@@ -267,6 +273,20 @@ void write_shader_variant_rules(std::ostream& output, const Inventory& inventory
             if (guid.size() != 32 || guid.find_first_not_of("0123456789abcdef") != guid.npos) {
                 throw Error("shader variant rule GUID is invalid");
             }
+            std::vector<ShaderVariant> rows;
+            try {
+                rows = metadata_rows(asset);
+            } catch (const Error& error) {
+                if (!dummy_shaders.contains(asset.object.path_id)) {
+                    throw;
+                }
+                unresolved.emplace(asset.object.path_id, std::pair(guid, error.what()));
+                continue;
+            }
+            if (!first) {
+                output << ',';
+            }
+            first = false;
             output << "{\"guid\":" << json_string(guid)
                    << ",\"name\":" << json_string(shader_name(asset))
                    << ",\"path_id\":" << asset.object.path_id << ",\"rows\":[";
@@ -280,6 +300,17 @@ void write_shader_variant_rules(std::ostream& output, const Inventory& inventory
             }
             output << "]}";
         }
+    }
+    output << "],\"complete\":" << (unresolved.empty() ? "true" : "false")
+           << ",\"unresolved_shaders\":[";
+    first = true;
+    for (const auto& [id, failure] : unresolved) {
+        if (!first) {
+            output << ',';
+        }
+        first = false;
+        output << "{\"path_id\":" << id << ",\"guid\":" << json_string(failure.first)
+               << ",\"error\":" << json_string(failure.second) << '}';
     }
     output << "]}\n";
 }
@@ -433,8 +464,8 @@ bool compare_shader_bundles(std::ostream& output, const Inventory& source,
                 if (asset.class_id != 48) {
                     continue;
                 }
-                const auto id = identities ? project_asset_identity(asset, *identities)
-                                           : original_id(asset);
+                const auto id =
+                    identities ? project_asset_identity(asset, *identities) : original_id(asset);
                 if (!id) {
                     unattributed.push_back({&file, &asset});
                 } else if (!candidates.emplace(*id, RebuiltShader{&file, &asset}).second) {

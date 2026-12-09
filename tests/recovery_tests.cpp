@@ -3,6 +3,7 @@
 #include "vrca/controller.hpp"
 #include "vrca/controller_compare.hpp"
 #include "vrca/mesh_cache.hpp"
+#include "vrca/name_references.hpp"
 #include "vrca/project.hpp"
 #include "vrca/publication.hpp"
 #include "vrca/shader_catalog.hpp"
@@ -243,6 +244,78 @@ void test_controller() {
     member(member(*changed.value, "m_TOS").children.front(), "second").text = "changed";
     reject([&] { (void)vrca::recover_controller(changed, reference); });
 }
+
+void test_controller_transition_names() {
+    Fixture fixture;
+    auto controller = fixture.controller();
+    auto& selectors =
+        member(member(member(*controller.value, "m_Controller"), "m_StateMachineArray").children[0],
+               "m_SelectorStateConstantArray");
+    const auto hash = vrca::unity_crc32("Layer.Unoccupied");
+    auto entry = fixture.selector(true, 0xffffffffU);
+    auto exit = fixture.selector(false, 0);
+    member(entry, "m_FullPathID").bits = hash;
+    member(exit, "m_FullPathID").bits = hash;
+    selectors.children.push_back(entry);
+    selectors.children.push_back(exit);
+    const auto reference = [](vrca::PPtr) { return std::string("{fileID: 0}"); };
+    reject([&] { (void)vrca::recover_controller(controller, reference); });
+    const std::string source = "--- !u!1107 &71\nAnimatorStateMachine:\n  m_Name: Unoccupied\n";
+    vrca::ShaderInput input;
+    input.files.push_back({"Controlled.controller", vrca::Bytes(source.begin(), source.end())});
+    input.source_hash = vrca::sha256(input.files[0].bytes);
+    vrca::NameReferences references;
+    vrca::collect_name_references(references, input);
+    const auto supplied = vrca::recover_controller(controller, reference, {}, &references);
+    check(supplied.name_references.size() == 1 && supplied.name_references[0].source_hash == hash &&
+              supplied.name_references[0].full_path == "Layer.Unoccupied" &&
+              supplied.name_references[0].reference_name == "Unoccupied",
+          "supplied machine labels require a full-path CRC match and explicit provenance");
+    const std::string label = "Idle -> Unoccupied";
+    member(*controller.value, "m_TOS")
+        .children.push_back(
+            fixture.object("data", {fixture.integer("first", vrca::unity_crc32(label)),
+                                    fixture.text("second", label)}));
+    const auto recovered = vrca::recover_controller(controller, reference);
+    check(recovered.issues.empty() &&
+              recovered.yaml.find("m_Name: \"Unoccupied\"") != std::string::npos &&
+              vrca::recover_controller(controller, reference, {}, &references)
+                  .name_references.empty(),
+          "empty machine names use stored transition labels only after full-path CRC validation");
+    member(selectors.children.back(), "m_FullPathID").bits ^= 1;
+    reject([&] { (void)vrca::recover_controller(controller, reference); });
+}
+
+void test_controller_transform_masks() {
+    Fixture fixture;
+    auto controller = fixture.controller();
+    auto& layer = member(member(*controller.value, "m_Controller"), "m_LayerArray").children[0];
+    const std::string original = "Rig/Probe_7182930405";
+    const auto hash = vrca::unity_crc32(original);
+    auto& entries = member(member(layer, "m_SkeletonMask"), "m_Data");
+    entries.children = {
+        fixture.object("data", {fixture.integer("m_PathHash", 0), fixture.real("m_Weight", 1)}),
+        fixture.object("data", {fixture.integer("m_PathHash", hash), fixture.real("m_Weight", 0)})};
+    const auto reference = [](vrca::PPtr) { return std::string("{fileID: 0}"); };
+    reject([&] { (void)vrca::recover_controller(controller, reference); });
+    const auto paths = [&](std::uint32_t requested) {
+        return requested == 0 ? vrca::ControllerTransformPath{0, "", ""}
+                              : vrca::ControllerTransformPath{requested, original, "Rig/Probe"};
+    };
+    const auto recovered = vrca::recover_controller(controller, reference, paths);
+    check(recovered.mask_paths.size() == 2 && recovered.mask_paths[1].source_hash == hash &&
+              recovered.mask_paths[1].source_path == original &&
+              recovered.mask_paths[1].exported_path == "Rig/Probe" &&
+              recovered.yaml.find("m_Path: \"Rig/Probe\"") != std::string::npos,
+          "transform masks preserve weights and carry explicit source-to-export path mapping");
+    reject([&] {
+        (void)vrca::recover_controller(controller, reference, [](std::uint32_t requested) {
+            return vrca::ControllerTransformPath{requested, "Wrong", "Rig/Probe"};
+        });
+    });
+    member(entries.children[1], "m_Weight").bits = std::bit_cast<std::uint32_t>(0.25f);
+    reject([&] { (void)vrca::recover_controller(controller, reference, paths); });
+}
 void test_float_preservation() {
     std::uint32_t state = 0x1267abcd;
     for (unsigned i = 0; i < 10000; ++i) {
@@ -260,7 +333,9 @@ void test_float_preservation() {
     check(vrca::unity_float(-0.0f) == "-0", "negative zero preservation");
     check(vrca::unity_float(std::numeric_limits<float>::infinity()) == "Infinity",
           "Unity infinity syntax");
-    reject([] { (void)vrca::unity_float(std::numeric_limits<float>::quiet_NaN()); });
+    check(vrca::unity_float(0x7fc00000U, 4) == "NaN" && vrca::unity_float(0xffc00000U, 4) == "-NaN",
+          "canonical float32 NaN signs use independently checked native parser spellings");
+    reject([] { (void)vrca::unity_float(0x7fc00001U, 4); });
     reject([] { (void)vrca::unity_float(0, 2); });
 }
 void test_unity_maps() {
@@ -335,6 +410,21 @@ void test_unity_maps() {
     std::ostringstream empty_numeric;
     vrca::write_unity_map(empty_numeric, table, schema, 2, write_value);
     check(empty_numeric.str() == " {}\n", "empty numeric map retains its mapping form");
+}
+
+void test_builtin_references() {
+    vrca::External builtin{"00000000000000000e00000000000000", 0,
+                           "Library/unity default resources"};
+    check(vrca::unity_builtin_reference(builtin, 10202) ==
+              "{fileID: 10202, guid: 0000000000000000e000000000000000, type: 0}",
+          "intrinsic resource references preserve the stored object identity");
+    builtin.path = "Other/unity default resources";
+    check(!vrca::unity_builtin_reference(builtin, 10202),
+          "a matching filename cannot establish an intrinsic resource identity");
+    builtin.path = "Library/unity default resources";
+    builtin.guid[0] = 'a';
+    check(!vrca::unity_builtin_reference(builtin, 10202),
+          "intrinsic resource names cannot override a different GUID");
 }
 
 void test_animation_aliases() {
@@ -427,11 +517,355 @@ void test_animation_aliases() {
           "a later unsupported property does not publish an unused path alias");
 }
 
+void test_animation_profiles_and_scripts() {
+    Fixture fixture;
+    vrca::AnimationNames names;
+    names.paths.emplace(0, "");
+    names.properties.emplace(vrca::unity_crc32("Speed"), "Speed");
+    names.properties.emplace(vrca::unity_crc32("weight"), "weight");
+    auto legacy = fixture.clip(false);
+    auto& legacy_binding =
+        member(member(*legacy.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    std::erase_if(legacy_binding.children,
+                  [](const Value& value) { return value.node->name == "isIntCurve"; });
+    reject([&] { (void)vrca::recover_animation(legacy, names); });
+    names.source_engine = "2019.4.31f1";
+    check(vrca::recover_animation(legacy, names).curves.size() == 1,
+          "legacy binding layout is admitted only with its source profile");
+    names.source_engine = "2022.3.22f1";
+    reject([&] { (void)vrca::recover_animation(legacy, names); });
+
+    auto empty = fixture.clip(false);
+    auto& data = member(member(member(*empty.value, "m_MuscleClip"), "m_Clip"), "data");
+    member(member(data, "m_StreamedClip"), "data").children.clear();
+    member(member(data, "m_ConstantClip"), "data").children.clear();
+    member(member(*empty.value, "m_ClipBindingConstant"), "genericBindings").children.clear();
+    const auto no_motion = vrca::recover_animation(empty, names);
+    check(no_motion.curves.empty() && no_motion.issues.empty(),
+          "empty streamed channel set needs no manufactured terminal frame");
+    member(member(data, "m_StreamedClip"), "curveCount").bits = 1;
+    reject([&] { (void)vrca::recover_animation(empty, names); });
+
+    auto script_clip = fixture.clip(false);
+    auto& binding =
+        member(member(*script_clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    member(binding, "typeID").bits = 114;
+    member(binding, "customType").bits = 24;
+    member(binding, "attribute").bits = vrca::unity_crc32("weight");
+    auto& script_id = member(member(binding, "script"), "m_PathID");
+    script_id.bits = std::uint64_t(std::int64_t(-7130365));
+    script_id.width = 8;
+    script_id.unsigned_integer = false;
+    const auto recovered = vrca::recover_animation(script_clip, names);
+    check(recovered.issues.empty() && recovered.curves.size() == 1 &&
+              recovered.curves[0].class_id == 114 && recovered.curves[0].attribute == "weight" &&
+              recovered.curves[0].script.path_id == -7130365 &&
+              recovered.curves[0].channels[0][0].value == 0.75f,
+          "script float curve retains its component identity and samples");
+    std::ostringstream missing_writer;
+    reject([&] {
+        vrca::write_animation_curves(missing_writer, recovered, vrca::AnimationStorage::floating);
+    });
+    std::ostringstream yaml;
+    vrca::write_animation_curves(
+        yaml, recovered, vrca::AnimationStorage::floating, [](vrca::PPtr pointer) {
+            check(pointer.file_id == 0 && pointer.path_id == -7130365,
+                  "animation reference writer receives the source ID");
+            return "{fileID: 11500000, guid: " + std::string(32, 'c') + ", type: 3}";
+        });
+    check(yaml.str().find("classID: 114") != std::string::npos &&
+              yaml.str().find("script: {fileID: 11500000, guid: " + std::string(32, 'c')) !=
+                  std::string::npos,
+          "script curve YAML uses the resolved component reference");
+    member(binding, "typeID").bits = 95;
+    reject([&] { (void)vrca::recover_animation(script_clip, names); });
+    member(binding, "typeID").bits = 114;
+    binding.children.push_back(fixture.integer("isSerializeReferenceCurve", 1));
+    reject([&] { (void)vrca::recover_animation(script_clip, names); });
+}
+
+void test_animation_input_names() {
+    Fixture fixture;
+    auto clip = fixture.clip(false);
+    auto& bindings = member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings");
+    member(bindings.children[0], "typeID").bits = 114;
+    member(bindings.children[0], "attribute").bits = vrca::unity_crc32("settings.weight");
+    auto second = bindings.children[0];
+    member(second, "attribute").bits = vrca::unity_crc32("sources.Array.data[0].weight");
+    bindings.children.push_back(second);
+    auto collider_binding = bindings.children[0];
+    member(collider_binding, "typeID").bits = 65;
+    member(collider_binding, "attribute").bits = vrca::unity_crc32("m_Center.x");
+    bindings.children.push_back(collider_binding);
+    vrca::Asset component;
+    component.class_id = 114;
+    component.value = fixture.object(
+        "Base",
+        {fixture.object("settings", {fixture.real("weight", 0.25f)}),
+         fixture.array("sources", {fixture.object("data", {fixture.real("weight", 0.5f)})})});
+    vrca::Asset collider;
+    collider.class_id = 65;
+    collider.value =
+        fixture.object("Base", {fixture.object("m_Center", {fixture.real("x", 0.25f)})});
+    vrca::Asset avatar;
+    avatar.class_id = 90;
+    avatar.value = fixture.object(
+        "Base",
+        {fixture.array(
+            "m_TOS",
+            {fixture.object("data", {fixture.integer("first", vrca::unity_crc32("Rig/Probe")),
+                                     fixture.text("second", "Rig/Probe")})})});
+    vrca::AssetFile file;
+    file.file.engine_version = "2022.3.22f1";
+    file.assets = {clip, component, avatar, collider};
+    const auto names = vrca::collect_animation_names(file);
+    check(names.source_engine == file.file.engine_version &&
+              names.paths.at(vrca::unity_crc32("Rig/Probe")) == "Rig/Probe",
+          "stored Avatar paths and source engine remain available to animation recovery");
+    check(names.properties.at(vrca::unity_crc32("settings.weight")) == "settings.weight" &&
+              names.properties.at(vrca::unity_crc32("sources.Array.data[0].weight")) ==
+                  "sources.Array.data[0].weight",
+          "script property names come from existing nested fields and array elements");
+    check(!names.properties.contains(vrca::unity_crc32("settings.unknown")),
+          "script property collection does not invent absent fields");
+    check(names.properties.at(vrca::unity_crc32("m_Center.x")) == "m_Center.x",
+          "native component property paths come from matching source class fields");
+    file.assets.pop_back();
+    const auto stripped = vrca::collect_animation_names(file);
+    check(stripped.properties.at(vrca::unity_crc32("m_Center.x")) == "m_Center.x",
+          "known BoxCollider bindings remain readable when the component was stripped");
+    vrca::Asset mask;
+    mask.class_id = 319;
+    mask.value = fixture.object(
+        "Base", {fixture.array("m_Elements",
+                               {fixture.object("data", {fixture.text("m_Path", "Rig/Gaze")})})});
+    file.assets.push_back(mask);
+    check(vrca::collect_animation_names(file).paths.at(vrca::unity_crc32("Rig/Gaze")) == "Rig/Gaze",
+          "stored transform-mask paths remain available independently of hierarchy objects");
+}
+
+void test_animation_material_and_constraint_bindings() {
+    Fixture fixture;
+    auto clip = fixture.clip(false);
+    auto& binding =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    member(binding, "typeID").bits = 23;
+    member(binding, "customType").bits = 22;
+    const auto encoded = (vrca::unity_crc32("_ProbeAmount") & 0x0fffffffU) | 0x80000000U;
+    member(binding, "attribute").bits = encoded;
+    vrca::Asset material;
+    material.class_id = 21;
+    material.value = fixture.object(
+        "Base", {fixture.object(
+                    "m_SavedProperties",
+                    {fixture.array("m_Floats",
+                                   {fixture.object("data", {fixture.text("first", "_ProbeAmount"),
+                                                            fixture.real("second", 0.5f)})}),
+                     fixture.array("m_TexEnvs",
+                                   {fixture.object("data", {fixture.text("first", "_ProbeTexture"),
+                                                            fixture.object("second", {})})})})});
+    vrca::AssetFile file;
+    file.assets = {clip, material};
+    auto names = vrca::collect_animation_names(file);
+    auto recovered = vrca::recover_animation(clip, names);
+    check(recovered.issues.empty() && recovered.curves.size() == 1 &&
+              recovered.curves[0].attribute == "material._ProbeAmount",
+          "material binding uses the encoded property hash and a stored property name");
+    const auto color = (vrca::unity_crc32("_ProbeAmount") & 0x0fffffffU) | 0x60000000U;
+    const auto offset = (vrca::unity_crc32("_ProbeTexture_ST") & 0x0fffffffU) | 0x30000000U;
+    member(binding, "attribute").bits = color;
+    auto second = binding;
+    member(second, "attribute").bits = offset;
+    member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings")
+        .children.push_back(second);
+    file.assets[0] = clip;
+    names = vrca::collect_animation_names(file);
+    check(names.material_properties.at(color) == "material._ProbeAmount.b" &&
+              names.material_properties.at(offset) == "material._ProbeTexture_ST.w" &&
+              !names.material_properties.contains(encoded),
+          "material components and texture transforms keep their packed domains");
+    auto texture_clip = fixture.clip(false);
+    auto& texture_binding =
+        member(member(*texture_clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    member(texture_binding, "typeID").bits = 23;
+    member(texture_binding, "customType").bits = 22;
+    const auto texture_transform =
+        (vrca::unity_crc32("_ProbeTexture2_ST") & 0x0fffffffU) | 0x30000000U;
+    member(texture_binding, "attribute").bits = texture_transform;
+    vrca::Asset texture_shader;
+    texture_shader.class_id = 48;
+    texture_shader.value = fixture.object(
+        "Base",
+        {fixture.object(
+            "m_ParsedForm",
+            {fixture.object(
+                 "m_PropInfo",
+                 {fixture.array("m_Props",
+                                {fixture.object("data", {fixture.text("m_Name", "_ProbeTexture2"),
+                                                         fixture.integer("m_Type", 4)})})}),
+             fixture.array("m_SubShaders")})});
+    file.assets = {texture_clip, texture_shader};
+    names = vrca::collect_animation_names(file);
+    check(names.material_properties.at(texture_transform) == "material._ProbeTexture2_ST.w",
+          "texture transform names remain recoverable from shader texture properties alone");
+    const auto uniform = (vrca::unity_crc32("_ProbeUniform") & 0x0fffffffU) | 0x10000000U;
+    member(texture_binding, "attribute").bits = uniform;
+    member(member(*texture_shader.value, "m_ParsedForm"), "m_SubShaders") = fixture.array(
+        "m_SubShaders",
+        {fixture.object(
+            "data",
+            {fixture.array(
+                "m_Passes",
+                {fixture.object(
+                    "data", {fixture.array(
+                                "m_NameIndices",
+                                {fixture.object("data", {fixture.text("first", "_ProbeUniform"),
+                                                         fixture.integer("second", 5)})})})})})});
+    file.assets = {texture_clip, texture_shader};
+    names = vrca::collect_animation_names(file);
+    check(names.material_properties.at(uniform) == "material._ProbeUniform.y",
+          "shader uniform names need no public material property declaration");
+
+    clip = fixture.clip(false);
+    auto& constraint =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    member(constraint, "typeID").bits = 1818360608;
+    member(constraint, "customType").bits = 31;
+    member(constraint, "attribute").bits = 0xfffffff3U;
+    names.paths.emplace(0, "");
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.issues.empty() && recovered.curves[0].attribute == "m_Weight",
+          "PositionConstraint signed weight selector is preserved");
+    member(constraint, "attribute").bits = 28;
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.issues.empty() &&
+              recovered.curves[0].attribute == "m_Sources.Array.data[1].weight",
+          "constraint source selectors use four low property bits");
+    member(constraint, "attribute").bits = 29;
+    check(!vrca::recover_animation(clip, names).issues.empty(),
+          "unimplemented constraint selectors remain explicit failures");
+}
+
+void test_animation_object_references() {
+    Fixture fixture;
+    auto clip = fixture.clip(true);
+    auto& muscle = member(*clip.value, "m_MuscleClip");
+    auto& data = member(member(muscle, "m_Clip"), "data");
+    auto& stream = member(data, "m_StreamedClip");
+    auto& count = member(stream, "curveCount");
+    count.width = 2;
+    count.bits = 0;
+    auto discrete = fixture.integer("discreteCurveCount", 1);
+    discrete.width = 2;
+    stream.children.push_back(discrete);
+    auto& words = member(stream, "data").children;
+    words.clear();
+    const auto word = [&](std::uint32_t bits) { words.push_back(fixture.integer("data", bits)); };
+    word(std::bit_cast<std::uint32_t>(-std::numeric_limits<float>::max()));
+    word(1);
+    for (unsigned i = 0; i < 5; ++i) {
+        word(0);
+    }
+    word(std::bit_cast<std::uint32_t>(std::numeric_limits<float>::infinity()));
+    word(0);
+    auto& binding_constant = member(*clip.value, "m_ClipBindingConstant");
+    auto& binding = member(binding_constant, "genericBindings").children[0];
+    member(binding, "typeID").bits = 23;
+    member(binding, "customType").bits = 21;
+    member(binding, "attribute").bits = 2;
+    member(binding, "isPPtrCurve").bits = 1;
+    binding_constant.children.push_back(
+        fixture.array("pptrCurveMapping", {fixture.pointer("data", 7000421)}));
+    vrca::AnimationNames names;
+    names.paths.emplace(0, "");
+    auto recovered = vrca::recover_animation(clip, names);
+    check(recovered.issues.empty() && recovered.curves.size() == 1 &&
+              recovered.curves[0].storage == vrca::AnimationStorage::object_reference &&
+              recovered.curves[0].attribute == "m_Materials.Array.data[2]" &&
+              recovered.curves[0].object_keys.size() == 1 &&
+              recovered.curves[0].object_keys[0].time == 0 &&
+              recovered.curves[0].object_keys[0].value.path_id == 7000421,
+          "initial material reference survives a split discrete stream with no later key");
+    std::ostringstream missing;
+    reject([&] {
+        vrca::write_animation_curves(missing, recovered, vrca::AnimationStorage::object_reference);
+    });
+    std::ostringstream yaml;
+    vrca::write_animation_curves(
+        yaml, recovered, vrca::AnimationStorage::object_reference,
+        [](vrca::PPtr pointer) { return "{fileID: " + std::to_string(pointer.path_id) + "}"; });
+    check(yaml.str().find("value: {fileID: 7000421}") != std::string::npos &&
+              yaml.str().find("m_Materials.Array.data[2]") != std::string::npos,
+          "object key YAML resolves the original material identity");
+    words[6].bits = std::bit_cast<std::uint32_t>(0.5f);
+    check(!vrca::recover_animation(clip, names).issues.empty(),
+          "fractional object mapping indices cannot silently truncate");
+    words[6].bits = std::bit_cast<std::uint32_t>(1.0f);
+    check(!vrca::recover_animation(clip, names).issues.empty(),
+          "out of range object mapping indices remain failures");
+    words[6].bits = 0;
+    member(stream, "curveCount").width = 4;
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+}
+
+void test_animation_nonfinite_segments() {
+    Fixture fixture;
+    auto clip = fixture.clip(true);
+    auto& words =
+        member(member(member(member(member(*clip.value, "m_MuscleClip"), "m_Clip"), "data"),
+                      "m_StreamedClip"),
+               "data")
+            .children;
+    for (const auto index : {3, 4, 5, 10, 11, 12}) {
+        words[index].bits = 0;
+    }
+    words[6].bits = std::bit_cast<std::uint32_t>(0.125f);
+    words[13].bits = 0xffc00000U;
+    vrca::AnimationNames names;
+    names.paths.emplace(0, "");
+    names.properties.emplace(vrca::unity_crc32("Speed"), "Speed");
+    const auto recovered = vrca::recover_animation(clip, names);
+    const auto& keys = recovered.curves[0].channels[0];
+    check(recovered.issues.empty() && keys.size() == 2 &&
+              std::bit_cast<std::uint32_t>(keys[1].value) == 0xffc00000U &&
+              std::isinf(keys[0].out_slope) && std::isinf(keys[1].in_slope),
+          "NaNimation boundaries keep exact payloads and hold the previous constant segment");
+    std::ostringstream yaml;
+    vrca::write_animation_curves(yaml, recovered, vrca::AnimationStorage::floating);
+    check(yaml.str().find("value: -NaN") != std::string::npos,
+          "negative canonical NaN uses the verified native parser spelling");
+    words[13].bits = 0xffc00001U;
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+    words[13].bits = 0xffc00000U;
+    words[3].bits = std::bit_cast<std::uint32_t>(1.0f);
+    reject([&] { (void)vrca::recover_animation(clip, names); });
+}
+
 void test_animation() {
     Fixture fixture;
     vrca::AnimationNames names;
     names.paths.emplace(0, "");
     names.properties.emplace(vrca::unity_crc32("Speed"), "Speed");
+    auto translation_clip = fixture.clip(false);
+    auto& translation =
+        member(member(*translation_clip.value, "m_ClipBindingConstant"), "genericBindings")
+            .children[0];
+    member(translation, "customType").bits = 8;
+    for (const auto& [index, expected] :
+         std::initializer_list<std::pair<std::uint32_t, std::string_view>>{
+             {137, "SpineTDOF.x"},
+             {151, "HeadTDOF.z"},
+             {187, "LeftHandTDOF.z"},
+             {199, "RightHandTDOF.z"}}) {
+        member(translation, "attribute").bits = index;
+        const auto translation_recovery = vrca::recover_animation(translation_clip, names);
+        check(translation_recovery.issues.empty() &&
+                  translation_recovery.curves[0].attribute == expected,
+              "humanoid translation channels use the native 200-channel table");
+    }
+    member(translation, "attribute").bits = 200;
+    check(!vrca::recover_animation(translation_clip, names).issues.empty(),
+          "out of range humanoid channels are not given invented names");
     auto clip = fixture.clip(false);
     auto recovered = vrca::recover_animation(clip, names);
     check(recovered.issues.empty() && recovered.curves.size() == 1, "constant binding recovery");
@@ -495,6 +929,26 @@ void test_animation() {
     member(member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children.front(),
            "isIntCurve")
         .bits = 1;
+    auto& integer_constant =
+        member(member(member(member(member(*clip.value, "m_MuscleClip"), "m_Clip"), "data"),
+                      "m_ConstantClip"),
+               "data")
+            .children[0];
+    integer_constant.bits = 3;
+    recovered = vrca::recover_animation(clip, names);
+    check(recovered.issues.empty() && recovered.curves[0].integer &&
+              std::bit_cast<std::uint32_t>(recovered.curves[0].channels[0][0].value) == 3,
+          "integer animation constants retain runtime value bits without a numeric cast");
+    std::ostringstream integer_yaml;
+    vrca::write_animation_curves(integer_yaml, recovered, vrca::AnimationStorage::floating);
+    check(integer_yaml.str().find("value: 4.20389539e-45") != std::string::npos &&
+              integer_yaml.str().find("flags: 1") != std::string::npos,
+          "editable integer curves keep discrete flags and exact finite value bits");
+    integer_constant.bits = 16777217;
+    recovered = vrca::recover_animation(clip, names);
+    check(std::bit_cast<std::uint32_t>(recovered.curves[0].channels[0][0].value) == 16777217,
+          "integer payloads do not lose precision through a numeric float conversion");
+    integer_constant.bits = 0xffffffffU;
     reject([&] { (void)vrca::recover_animation(clip, names); });
     clip = fixture.clip(false);
     member(member(*clip.value, "m_MuscleClip"), "m_StopTime").bits =
@@ -684,11 +1138,127 @@ void test_prefab_root_names() {
         if (scenario == 1) {
             const auto preserved = directory.path / "preserved";
             vrca::export_project(bundle, inventory, preserved, {}, {}, source_path, {}, {true});
-            check(std::filesystem::exists(preserved / "Assets/Recovered/Prefabs/10/Shared Root.prefab") &&
-                      std::filesystem::exists(preserved / "Assets/Recovered/Prefabs/11/Shared Root.prefab"),
+            check(std::filesystem::exists(preserved /
+                                          "Assets/Recovered/Prefabs/10/Shared Root.prefab") &&
+                      std::filesystem::exists(preserved /
+                                              "Assets/Recovered/Prefabs/11/Shared Root.prefab"),
                   "preserve-name-ids retains distinct original ID folders and root names");
         }
     }
+}
+
+void test_project_audio_resources() {
+    TemporaryDirectory directory;
+    Fixture fixture;
+    const auto source_path = directory.path / "source.bin";
+    std::ofstream(source_path, std::ios::binary) << "controlled audio source";
+    vrca::Bundle bundle;
+    bundle.payload = {9, 1, 2, 3, 8};
+    bundle.members.push_back({"controlled.resource", 0, 5, 0});
+    vrca::Inventory inventory;
+    inventory.source_hash = vrca::sha256(vrca::read_file(source_path));
+    vrca::AssetFile file;
+    file.member_path = "CAB-controlled";
+    file.file.engine_version = "2022.3.22f1";
+    file.file.schemas.resize(1);
+    for (std::int64_t id = 44; id < 46; ++id) {
+        vrca::Asset clip;
+        clip.class_id = 83;
+        clip.class_name = "AudioClip";
+        clip.name = "ControlledTone" + std::to_string(id);
+        clip.object.path_id = id;
+        clip.value = fixture.object(
+            "Base", {fixture.text("m_Name", clip.name), fixture.integer("m_CompressionFormat", 1),
+                     fixture.object(
+                         "m_Resource",
+                         {fixture.text("m_Source", "archive:/CAB-controlled/controlled.resource"),
+                          fixture.integer("m_Offset", 1), fixture.integer("m_Size", 3)})});
+        file.assets.push_back(std::move(clip));
+    }
+    inventory.files.push_back(std::move(file));
+    const auto project = directory.path / "project";
+    vrca::export_project(bundle, inventory, project, {}, {}, source_path);
+    const vrca::Bytes expected{1, 2, 3};
+    const auto path = "Assets/Recovered/AudioData/" + vrca::sha256(expected) + ".resource";
+    check(vrca::read_file(project / path) == expected &&
+              bundle.payload == vrca::Bytes({9, 1, 2, 3, 8}),
+          "audio export preserves exact encoded bytes and the source bundle");
+    check(std::distance(std::filesystem::directory_iterator(project / "Assets/Recovered/AudioData"),
+                        std::filesystem::directory_iterator{}) == 2,
+          "identical audio ranges share one resource and one metadata file");
+    const auto yaml_bytes =
+        vrca::read_file(project / "Assets/Recovered/AudioClip/ControlledTone44.asset");
+    const std::string yaml(yaml_bytes.begin(), yaml_bytes.end());
+    check(yaml.find(path) != yaml.npos && yaml.find("m_Offset: 0") != yaml.npos &&
+              yaml.find("m_Size: 3") != yaml.npos &&
+              yaml.find("m_CompressionFormat: 1") != yaml.npos &&
+              yaml.find("archive:/") == yaml.npos,
+          "AudioClip retains its format and references its copied resource from offset zero");
+    const auto receipt_bytes = vrca::read_file(project / "Recovery/audio.json");
+    const std::string receipt(receipt_bytes.begin(), receipt_bytes.end());
+    check(receipt.find("\"offset\":1") != receipt.npos && receipt.find(path) != receipt.npos &&
+              receipt.find("\"path_id\":45") != receipt.npos,
+          "audio evidence records both original ranges and their exported identity");
+    member(member(*inventory.files[0].assets[0].value, "m_Resource"), "m_Size").bits = 9;
+    const auto invalid = directory.path / "invalid";
+    reject([&] { vrca::export_project(bundle, inventory, invalid, {}, {}, source_path); });
+    check(!std::filesystem::exists(invalid), "invalid audio range prevents project publication");
+}
+
+void test_name_reference_inputs() {
+    TemporaryDirectory directory;
+    const std::string source =
+        "%YAML 1.1\n--- !u!1107 &58\nAnimatorStateMachine:\n  m_Name: \"Vacant \\\"Room\\\"\"\n"
+        "--- !u!1102 &59\nAnimatorState:\n  m_Name: NotAMachine\n"
+        "--- !u!1107 &60\nAnimatorStateMachine:\n  m_Name: 'Pilot''s Room'\n";
+    const std::string shader = "float4 _ControlledVector_ST; float _UnusedAmount;\n";
+    std::ofstream(directory.path / "Controlled.controller") << source;
+    std::ofstream(directory.path / "Controlled.hlsl") << shader;
+    std::ofstream(directory.path / "Controlled.shader")
+        << "Shader \"Controlled/Reference\" { Properties { "
+           "_ControlledTexture (\"Texture\", 2D) = \"white\" {} } SubShader {} }\n";
+    const auto references = vrca::read_name_references({directory.path});
+    check(references.files.size() == 3 && references.controller_names.contains("Vacant \"Room\"") &&
+              references.controller_names.contains("Pilot's Room") &&
+              !references.controller_names.contains("NotAMachine"),
+          "controller references retain scalar spelling and distinguish machine documents");
+    check(references.files[0].sha256 == vrca::sha256(vrca::Bytes(source.begin(), source.end())) &&
+              references.files[0].input_sha256.size() == 64 &&
+              references.shader_identifiers.at("_ControlledVector_ST").contains(1),
+          "reference candidates bind to exact source files and snapshot hashes");
+    check(references.texture_transforms.at("_ControlledTexture_ST").contains(2) &&
+              !references.shader_identifiers.contains("_ControlledTexture_ST"),
+          "implicit texture transforms have distinct declaration-based provenance");
+    Fixture fixture;
+    auto clip = fixture.clip(false);
+    auto& binding =
+        member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children[0];
+    const auto hash = vrca::unity_crc32("_ControlledVector_ST");
+    const auto attribute = (hash & 0x0fffffffU) | 0x20000000U;
+    member(binding, "customType").bits = 22;
+    member(binding, "typeID").bits = 23;
+    member(binding, "attribute").bits = attribute;
+    vrca::AssetFile file;
+    file.assets.push_back(clip);
+    check(vrca::collect_animation_names(file).material_properties.empty(),
+          "absent material names remain unresolved without source references");
+    const auto names = vrca::collect_animation_names(file, &references);
+    check(names.material_properties.at(attribute) == "material._ControlledVector_ST.z" &&
+              names.referenced_material_properties.at(attribute) ==
+                  "material._ControlledVector_ST.z" &&
+              names.material_properties.size() == 1,
+          "source identifiers resolve only requested packed material hashes and retain provenance");
+    auto ambiguous = references;
+    ambiguous.shader_identifiers.emplace(vrca::unity_crc32_alias(hash), std::set<std::size_t>{1});
+    reject([&] { (void)vrca::collect_animation_names(file, &ambiguous); });
+    for (const auto invalid : {"\"bad\\u0041\"", "\"unterminated", "|"}) {
+        std::ofstream(directory.path / "Controlled.controller")
+            << "--- !u!1107 &58\nAnimatorStateMachine:\n  m_Name: " << invalid << '\n';
+        reject([&] { (void)vrca::read_name_references({directory.path}); });
+    }
+    std::ofstream(directory.path / "Controlled.controller")
+        << "--- !u!1107 &58\nAnimatorStateMachine:\n  m_Name: " << std::string(4097, 'a') << '\n';
+    reject([&] { (void)vrca::read_name_references({directory.path}); });
 }
 
 void test_project_names() {
@@ -700,9 +1270,11 @@ void test_project_names() {
              {"FT_9523f51ec68370890df4a0c8824ffc8b", "FT"},
              {"prefab-id-v1_avtr_6f89d135-96be-4e5a-bb53-6b57751c38e1_5423601179",
               "Recovered Avatar"},
-             {"Joint.008", "Joint.008"}, {"Surface1", "Surface1"},
+             {"Joint.008", "Joint.008"},
+             {"Surface1", "Surface1"},
              {"Feature2Weight_True_2", "Feature2Weight_True_2"},
-             {"Root$7b6373a1-efa1-4676-b58a-a915c7af125z", "Root$7b6373a1-efa1-4676-b58a-a915c7af125z"}}) {
+             {"Root$7b6373a1-efa1-4676-b58a-a915c7af125z",
+              "Root$7b6373a1-efa1-4676-b58a-a915c7af125z"}}) {
         check(vrca::clean_object_name(source) == target, "presentation suffix cleanup");
     }
     check(vrca::project_file_stem("CON.txt") == "_CON.txt", "Windows reserved file name");
@@ -739,21 +1311,24 @@ void test_project_names() {
     avatar.object.path_id = 6;
     avatar.name = "Avatar";
     const auto old_path_hash = vrca::unity_crc32("AccessoryAnchor" + suffix);
-    avatar.value = fixture.object("Base", {
-        fixture.array("m_TOS", {fixture.object("data", {
-            fixture.integer("first", old_path_hash), fixture.text("second", "AccessoryAnchor" + suffix)})}),
-        fixture.array("m_ID", {fixture.integer("data", old_path_hash)}),
-        fixture.array("m_SkeletonNameIDArray", {fixture.integer("data", old_path_hash)}),
-        fixture.object("m_HumanDescription", {fixture.text("m_BoneName", "AccessoryAnchor" + suffix)})});
+    avatar.value = fixture.object(
+        "Base",
+        {fixture.array("m_TOS", {fixture.object(
+                                    "data", {fixture.integer("first", old_path_hash),
+                                             fixture.text("second", "AccessoryAnchor" + suffix)})}),
+         fixture.array("m_ID", {fixture.integer("data", old_path_hash)}),
+         fixture.array("m_SkeletonNameIDArray", {fixture.integer("data", old_path_hash)}),
+         fixture.object("m_HumanDescription",
+                        {fixture.text("m_BoneName", "AccessoryAnchor" + suffix)})});
     file.assets.push_back(avatar);
     vrca::Asset mesh;
     mesh.class_id = 43;
     mesh.object.path_id = 7;
     mesh.name = "Mesh";
-    mesh.value = fixture.object("Base", {
-        fixture.array("m_BoneNameHashes", {fixture.integer("data", old_path_hash)}),
-        fixture.integer("m_RootBoneNameHash", old_path_hash),
-        fixture.text("blendShapeName", "AccessoryAnchor" + suffix)});
+    mesh.value = fixture.object(
+        "Base", {fixture.array("m_BoneNameHashes", {fixture.integer("data", old_path_hash)}),
+                 fixture.integer("m_RootBoneNameHash", old_path_hash),
+                 fixture.text("blendShapeName", "AccessoryAnchor" + suffix)});
     file.assets.push_back(mesh);
     const auto names = vrca::plan_project_names(file, {});
     check(names.objects.at(2) == "AccessoryAnchor (2)" && names.objects.at(3) == "AccessoryAnchor",
@@ -762,31 +1337,109 @@ void test_project_names() {
           "descendant paths follow renamed parents");
     const auto renamed = vrca::apply_project_names(clip, names);
     const auto* binding = renamed.value->find("binding");
-    check(renamed.name == "Clip" && binding->children[0].bits == vrca::unity_crc32("AccessoryAnchor (2)") &&
-              binding->children[1].text == "Feature91/FunctionalParameter" &&
-              binding->children[2].text == "AccessoryAnchor (2)/Tip",
-          "serialized clip path hashes and string paths change together without touching parameters");
+    check(
+        renamed.name == "Clip" &&
+            binding->children[0].bits == vrca::unity_crc32("AccessoryAnchor (2)") &&
+            binding->children[1].text == "Feature91/FunctionalParameter" &&
+            binding->children[2].text == "AccessoryAnchor (2)/Tip",
+        "serialized clip path hashes and string paths change together without touching parameters");
     check(clip.name == "Clip_123456789" &&
               clip.value->find("binding")->children[2].text == "AccessoryAnchor" + suffix + "/Tip",
           "name planning and application preserve original inventory evidence");
     const auto renamed_avatar = vrca::apply_project_names(avatar, names);
     const auto renamed_mesh = vrca::apply_project_names(mesh, names);
     const auto new_hash = vrca::unity_crc32("AccessoryAnchor (2)");
-    check(renamed_avatar.value->find("m_TOS")->children[0].children[0].bits == new_hash &&
-              renamed_avatar.value->find("m_TOS")->children[0].children[1].text == "AccessoryAnchor (2)" &&
-              renamed_avatar.value->find("m_ID")->children[0].bits == new_hash &&
-              renamed_avatar.value->find("m_SkeletonNameIDArray")->children[0].bits == new_hash &&
-              renamed_avatar.value->find("m_HumanDescription")->find("m_BoneName")->text ==
-                  "AccessoryAnchor (2)" &&
-              renamed_mesh.value->find("m_BoneNameHashes")->children[0].bits == new_hash &&
-              renamed_mesh.value->find("m_RootBoneNameHash")->bits == new_hash &&
-              renamed_mesh.value->find("blendShapeName")->text == "AccessoryAnchor" + suffix,
-          "Avatar path and name hashes follow hierarchy cleanup while shape identifiers stay intact");
+    check(
+        renamed_avatar.value->find("m_TOS")->children[0].children[0].bits == new_hash &&
+            renamed_avatar.value->find("m_TOS")->children[0].children[1].text ==
+                "AccessoryAnchor (2)" &&
+            renamed_avatar.value->find("m_ID")->children[0].bits == new_hash &&
+            renamed_avatar.value->find("m_SkeletonNameIDArray")->children[0].bits == new_hash &&
+            renamed_avatar.value->find("m_HumanDescription")->find("m_BoneName")->text ==
+                "AccessoryAnchor (2)" &&
+            renamed_mesh.value->find("m_BoneNameHashes")->children[0].bits == new_hash &&
+            renamed_mesh.value->find("m_RootBoneNameHash")->bits == new_hash &&
+            renamed_mesh.value->find("blendShapeName")->text == "AccessoryAnchor" + suffix,
+        "Avatar path and name hashes follow hierarchy cleanup while shape identifiers stay intact");
     const auto intact = vrca::plan_project_names(file, {true});
     check(intact.objects.at(2) == file.assets[1].name &&
               intact.paths.at("AccessoryAnchor" + suffix) == "AccessoryAnchor" + suffix &&
               vrca::apply_project_names(clip, intact).name == clip.name,
           "preserve-name-ids keeps original names and bindings");
+}
+
+void test_nested_animator_paths() {
+    Fixture fixture;
+    vrca::AssetFile file;
+    const std::string suffix = "_4938591076";
+    const auto object = [&](std::int64_t id, std::string name, std::string path) {
+        vrca::Asset asset;
+        asset.class_id = 1;
+        asset.object.path_id = id;
+        asset.root_game_object = 531;
+        asset.name = std::move(name);
+        asset.hierarchy_path = std::move(path);
+        asset.value = fixture.object("Base", {fixture.text("m_Name", asset.name)});
+        return asset;
+    };
+    const auto animator = [&](std::uint32_t id, std::uint32_t owner) {
+        vrca::Asset asset;
+        asset.class_id = 95;
+        asset.object.path_id = id;
+        asset.value = fixture.object("Base", {fixture.pointer("m_GameObject", owner)});
+        return asset;
+    };
+    file.assets.push_back(object(531, "Origin", "Origin"));
+    file.assets.push_back(object(697, "Satellite" + suffix, "Origin/Satellite" + suffix));
+    file.assets.push_back(
+        object(811, "Probe" + suffix, "Origin/Satellite" + suffix + "/Probe" + suffix));
+    file.assets.push_back(object(812, "Probe", "Origin/Satellite_Shadow/Probe"));
+    file.assets.push_back(animator(902, 697));
+    file.assets.push_back(animator(903, 697));
+    const auto paths = vrca::animator_relative_paths(file);
+    check(paths.size() == 1 && paths[0].relative_path == "Probe" + suffix,
+          "nested Animator scopes use descendant boundaries and deduplicate hosts");
+    const auto names = vrca::collect_animation_names(file);
+    const auto source_hash = vrca::unity_crc32("Probe" + suffix);
+    check(names.paths.at(source_hash) == "Probe" + suffix &&
+              !names.paths.contains(vrca::unity_crc32("Probe")),
+          "animation input names include actual Animator-relative paths");
+    // This sibling only exercises the host-prefix boundary and needs its own parent
+    // before name planning, which validates the complete exported hierarchy.
+    file.assets.push_back(object(813, "Satellite_Shadow", "Origin/Satellite_Shadow"));
+    const auto planned = vrca::plan_project_names(file, {});
+    check(planned.paths.at("Probe" + suffix) == "Probe" &&
+              planned.path_hashes.at(source_hash) == vrca::unity_crc32("Probe") &&
+              planned.paths.at("Satellite" + suffix + "/Probe" + suffix) == "Satellite/Probe",
+          "nested and prefab-root animation paths follow identical object renames");
+    auto clip = fixture.clip(false);
+    clip.object.path_id = 982;
+    member(member(member(*clip.value, "m_ClipBindingConstant"), "genericBindings").children[0],
+           "path")
+        .bits = source_hash;
+    file.assets.push_back(clip);
+    auto renamed = vrca::apply_project_names(clip, vrca::plan_project_names(file, {}));
+    check(
+        member(
+            member(member(*renamed.value, "m_ClipBindingConstant"), "genericBindings").children[0],
+            "path")
+                .bits == vrca::unity_crc32("Probe"),
+        "nested clip CRC32 follows the exported relative hierarchy");
+    const auto intact = vrca::plan_project_names(file, {true});
+    check(intact.paths.at("Probe" + suffix) == "Probe" + suffix &&
+              intact.path_hashes.at(source_hash) == source_hash,
+          "preserve-name-ids retains nested Animator binding identities");
+    auto broken = file;
+    member(member(*broken.assets[4].value, "m_GameObject"), "m_FileID").bits = 1;
+    reject([&] { (void)vrca::collect_animation_names(broken); });
+    reject([&] { (void)vrca::plan_project_names(broken, {}); });
+    file.assets.push_back(object(711, "Second", "Origin/Second"));
+    file.assets.push_back(object(712, "Probe" + suffix, "Origin/Second/Probe" + suffix));
+    file.assets.push_back(object(713, "Probe", "Origin/Second/Probe"));
+    file.assets.push_back(animator(914, 711));
+    reject([&] { (void)vrca::plan_project_names(file, {}); });
+    check(vrca::plan_project_names(file, {true}).paths.at("Probe" + suffix) == "Probe" + suffix,
+          "ambiguous scoped renames reject while intact source paths remain representable");
 }
 
 void test_project_identities() {
@@ -808,12 +1461,11 @@ void test_project_identities() {
     asset.class_id = 21;
     reject([&] { (void)vrca::project_asset_identity(asset, identities); });
     reject([&] { (void)vrca::read_project_identities(manifest, std::string(64, 'b')); });
-    for (const auto& invalid : {
-             "-42\t48\tAssets/../escape.shader\n",
-             "-42\t48\t/absolute.shader\n", "0\t48\tAssets/Null.shader\n",
-             "-42\t48\tAssets/A.shader\n-42\t48\tAssets/B.shader\n",
-             "-42\t48\tAssets/A.shader\n-43\t48\tAssets/a.shader\n",
-             "-42\t48\tAssets/A.shader\textra\n"}) {
+    for (const auto& invalid :
+         {"-42\t48\tAssets/../escape.shader\n", "-42\t48\t/absolute.shader\n",
+          "0\t48\tAssets/Null.shader\n", "-42\t48\tAssets/A.shader\n-42\t48\tAssets/B.shader\n",
+          "-42\t48\tAssets/A.shader\n-43\t48\tAssets/a.shader\n",
+          "-42\t48\tAssets/A.shader\textra\n"}) {
         write(header + invalid);
         reject([&] { (void)vrca::read_project_identities(manifest, hash); });
     }
@@ -1244,6 +1896,18 @@ void test_shader_variant_metadata() {
     auto& form = member(*invalid.value, "m_ParsedForm");
     member(form, "m_KeywordFlags").bytes = {};
     reject([&] { (void)vrca::shader_variant_metadata(invalid); });
+    inventory.files[0].assets[0] = invalid;
+    std::ostringstream strict_rules;
+    reject([&] { vrca::write_shader_variant_rules(strict_rules, inventory); });
+    std::ostringstream dummy_rules;
+    vrca::write_shader_variant_rules(dummy_rules, inventory, {}, {-42});
+    check(dummy_rules.str().find("\"complete\":false") != std::string::npos &&
+              dummy_rules.str().find("\"shaders\":[]") != std::string::npos &&
+              dummy_rules.str().find("\"unresolved_shaders\":[{\"path_id\":-42") !=
+                  std::string::npos &&
+              dummy_rules.str().find("shader keyword flags do not match") != std::string::npos,
+          "unverified dummies retain metadata failures without manufacturing an empty variant "
+          "domain");
     invalid = asset;
     member(member(*invalid.value, "m_ParsedForm"), "m_KeywordNames").children[1].text = "Z";
     reject([&] { (void)vrca::shader_variant_metadata(invalid); });
@@ -1252,6 +1916,37 @@ void test_shader_variant_metadata() {
     auto& pass = member(subshader, "m_Passes").children[0];
     member(member(pass, "progVertex"), "m_ParameterBlobIndices").children[3].children.pop_back();
     reject([&] { (void)vrca::shader_variant_metadata(invalid); });
+
+    auto with_use_pass = asset;
+    auto& passes =
+        member(member(member(*with_use_pass.value, "m_ParsedForm"), "m_SubShaders").children[0],
+               "m_Passes");
+    auto empty_plane = plane;
+    empty_plane.bytes = {};
+    auto use_pass =
+        fixture.object("data", {empty_plane, fixture.integer("m_Type", 1),
+                                fixture.text("m_UseName", "Controlled/PassLibrary/MAIN"),
+                                program("progVertex", false), program("progFragment", false),
+                                program("progGeometry", false), program("progHull", false),
+                                program("progDomain", false), program("progRayTracing", false)});
+    passes.children.insert(passes.children.begin(), use_pass);
+    const auto retained = vrca::shader_variant_metadata(with_use_pass);
+    check(retained.size() == 2 && retained[0].key.pass == 1 && retained[1].ordinal == 1,
+          "programless UsePass preserves following pass and variant identities");
+    member(passes.children[0], "progVertex") = program("progVertex", true);
+    reject([&] { (void)vrca::shader_variant_metadata(with_use_pass); });
+    passes.children[0] = use_pass;
+    member(passes.children[0], "m_Type").bits = 2;
+    const auto grab_rows = vrca::shader_variant_metadata(with_use_pass);
+    check(grab_rows.size() == 2 && grab_rows[0].key.pass == 1 && grab_rows[1].ordinal == 1,
+          "programless GrabPass preserves following pass and variant identities");
+    member(passes.children[0], "progFragment") = program("progFragment", true);
+    reject([&] { (void)vrca::shader_variant_metadata(with_use_pass); });
+    passes.children[0] = use_pass;
+    member(passes.children[0], "m_Type").bits = 3;
+    reject([&] { (void)vrca::shader_variant_metadata(with_use_pass); });
+    member(passes.children[0], "m_Type").bits = 0;
+    reject([&] { (void)vrca::shader_variant_metadata(with_use_pass); });
 }
 
 void test_shader_byte_comparison() {
@@ -1603,14 +2298,25 @@ void test_locked_material_identity() {
 int main() {
     try {
         test_controller();
+        test_controller_transition_names();
+        test_controller_transform_masks();
         test_float_preservation();
         test_typeless_yaml();
         test_unity_maps();
         test_animation();
+        test_animation_profiles_and_scripts();
+        test_animation_input_names();
+        test_animation_material_and_constraint_bindings();
+        test_animation_object_references();
+        test_animation_nonfinite_segments();
         test_animation_aliases();
+        test_builtin_references();
         test_controller_comparison();
         test_prefab_root_names();
         test_project_names();
+        test_nested_animator_paths();
+        test_project_audio_resources();
+        test_name_reference_inputs();
         test_project_identities();
         test_mesh_cache_manifest();
         test_project_shader_policy();

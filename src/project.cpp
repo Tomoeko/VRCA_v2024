@@ -3,6 +3,7 @@
 #include "vrca/animation.hpp"
 #include "vrca/controller.hpp"
 #include "vrca/mesh_cache.hpp"
+#include "vrca/name_references.hpp"
 #include "vrca/publication.hpp"
 #include "vrca/shader_catalog.hpp"
 #include "vrca/shader_compare.hpp"
@@ -31,6 +32,9 @@ struct ShaderExport {
     std::string source_hash;
 };
 struct ExportContext {
+    ExportContext(const Bundle& source_bundle, const Inventory& source_inventory,
+                  ProjectOptions project_options)
+        : bundle(source_bundle), inventory(source_inventory), options(project_options) {}
     const Bundle& bundle;
     const Inventory& inventory;
     std::map<AssetKey, AssetLocation> locations;
@@ -38,8 +42,10 @@ struct ExportContext {
     std::map<AssetKey, AnimationRecovery> animations;
     std::map<AssetKey, ControllerRecovery> controllers;
     std::map<AssetKey, ShaderExport> shaders;
+    std::map<AssetKey, std::pair<std::string, std::size_t>> audio_resources;
     std::map<AssetKey, std::string> material_guids;
     std::map<std::string, ProjectNames> names;
+    std::map<std::string, AnimationNames> binding_names;
     ProjectOptions options;
 };
 static std::string pointer_member(const AssetFile& file, const PPtr& pointer) {
@@ -195,9 +201,8 @@ static void plan_locations(ExportContext& context, const ScriptMap& scripts) {
             if (used_paths.insert(key).second) {
                 return result;
             }
-            result = path.parent_path() /
-                     (path.stem().string() + " (" + std::to_string(index) + ')' +
-                      path.extension().string());
+            result = path.parent_path() / (path.stem().string() + " (" + std::to_string(index) +
+                                           ')' + path.extension().string());
         }
     };
     for (const auto& file : context.inventory.files) {
@@ -208,12 +213,11 @@ static void plan_locations(ExportContext& context, const ScriptMap& scripts) {
                 continue;
             }
             const auto stem = project_file_stem(names.objects.at(asset.object.path_id));
-            const auto directory = context.options.preserve_name_ids
-                                       ? std::to_string(asset.object.path_id)
-                                       : stem;
+            const auto directory =
+                context.options.preserve_name_ids ? std::to_string(asset.object.path_id) : stem;
             // Duplicate root display names stay intact; their folders distinguish them.
-            const auto folder = unique_path(std::filesystem::path("Assets/Recovered/Prefabs") /
-                                            directory);
+            const auto folder =
+                unique_path(std::filesystem::path("Assets/Recovered/Prefabs") / directory);
             prefab_paths.emplace(asset.object.path_id, folder / (stem + ".prefab"));
         }
         const auto prefab_guid =
@@ -256,13 +260,12 @@ static void plan_locations(ExportContext& context, const ScriptMap& scripts) {
                 location.path = prefab_paths.at(root->object.path_id);
                 location.guid = stable_guid(prefab_guid + std::to_string(root->object.path_id));
             } else {
-                const auto suffix = context.options.preserve_name_ids
-                                        ? "_" + std::to_string(id)
-                                        : "";
-                location.path = unique_path(
-                    std::filesystem::path("Assets/Recovered") / asset.class_name /
-                    (project_file_stem(names.objects.at(id)) + suffix +
-                     extension_for(asset).string()));
+                const auto suffix =
+                    context.options.preserve_name_ids ? "_" + std::to_string(id) : "";
+                location.path =
+                    unique_path(std::filesystem::path("Assets/Recovered") / asset.class_name /
+                                (project_file_stem(names.objects.at(id)) + suffix +
+                                 extension_for(asset).string()));
                 location.guid =
                     source_asset_guid(context.inventory.source_hash, file.member_path, id);
             }
@@ -289,6 +292,13 @@ static void write_pointer(std::ostream& output, const ExportContext& context, co
         return;
     }
     const auto member = pointer_member(file, pointer);
+    if (pointer.file_id > 0) {
+        if (const auto builtin = unity_builtin_reference(
+                file.file.externals[std::size_t(pointer.file_id - 1)], pointer.path_id)) {
+            output << *builtin;
+            return;
+        }
+    }
     const auto found = context.locations.find({member, pointer.path_id});
     if (found == context.locations.end()) {
         throw Error("unresolved object reference: " + member + ":" +
@@ -398,20 +408,8 @@ static ByteView texture_data(const Bundle& bundle, const Value& stream) {
     if (!path || !offset || !size || offset->integer() < 0 || size->integer() < 0) {
         throw Error("invalid streamed texture descriptor");
     }
-    const auto name = std::filesystem::path(path->text).filename().string();
-    for (const auto& member : bundle.members) {
-        if (member.path != name) {
-            continue;
-        }
-        const auto bytes = bundle.view(member);
-        const auto start = std::uint64_t(offset->integer());
-        const auto count = std::uint64_t(size->integer());
-        if (start > bytes.size() || count > bytes.size() - start) {
-            throw Error("texture stream exceeds resource");
-        }
-        return bytes.subspan(std::size_t(start), std::size_t(count));
-    }
-    throw Error("missing texture resource: " + path->text);
+    return streamed_resource(bundle, path->string(), std::uint64_t(offset->integer()),
+                             std::uint64_t(size->integer()));
 }
 static void write_asset(std::ostream& output, const Asset& asset, const ExportContext& context,
                         const AssetFile& file, const AssetLocation& location) {
@@ -452,6 +450,7 @@ static void write_asset(std::ostream& output, const Asset& asset, const ExportCo
         if (animation) {
             const std::pair<std::string_view, AnimationStorage> curve_fields[] = {
                 {"m_FloatCurves", AnimationStorage::floating},
+                {"m_PPtrCurves", AnimationStorage::object_reference},
                 {"m_PositionCurves", AnimationStorage::position},
                 {"m_RotationCurves", AnimationStorage::rotation},
                 {"m_ScaleCurves", AnimationStorage::scale},
@@ -460,7 +459,11 @@ static void write_asset(std::ostream& output, const Asset& asset, const ExportCo
             for (const auto& [name, storage] : curve_fields) {
                 if (field.node->name == name) {
                     output << "  " << name << ':';
-                    write_animation_curves(output, *animation, storage);
+                    write_animation_curves(output, *animation, storage, [&](PPtr pointer) {
+                        std::ostringstream reference;
+                        write_pointer(reference, context, file, location, pointer);
+                        return reference.str();
+                    });
                     written = true;
                     break;
                 }
@@ -481,7 +484,11 @@ static void write_asset(std::ostream& output, const Asset& asset, const ExportCo
             continue;
         }
         output << "  " << field.node->name << ':';
-        if (!streamed_image.empty() && field.node->name == "image data") {
+        const auto audio = context.audio_resources.find({file.member_path, asset.object.path_id});
+        if (audio != context.audio_resources.end() && field.node->name == "m_Resource") {
+            output << "\n    m_Source: " << json_string(audio->second.first)
+                   << "\n    m_Offset: 0\n    m_Size: " << audio->second.second << '\n';
+        } else if (!streamed_image.empty() && field.node->name == "image data") {
             write_unity_typeless(output, streamed_image, 2);
         } else if (!streamed_image.empty() && field.node->name == "m_StreamData") {
             output << "\n    offset: 0\n    size: 0\n    path: \"\"\n";
@@ -524,6 +531,58 @@ static void write_meta(const std::filesystem::path& path, const AssetLocation& l
                << "\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n";
     }
 }
+static void export_audio_resources(ExportContext& context, const std::filesystem::path& staging) {
+    auto report = output_file(staging / "Recovery/audio.json");
+    report << "{\"schema\":\"vrca.audio-resources\",\"version\":1,\"source_sha256\":"
+           << json_string(context.inventory.source_hash) << ",\"clips\":[";
+    bool first = true;
+    std::set<std::string> emitted;
+    for (const auto& file : context.inventory.files) {
+        for (const auto& asset : file.assets) {
+            if (asset.class_id != 83 || !asset.value) {
+                continue;
+            }
+            const auto* resource = asset.value->find("m_Resource");
+            const auto* source = resource ? resource->find("m_Source") : nullptr;
+            const auto* offset = resource ? resource->find("m_Offset") : nullptr;
+            const auto* size = resource ? resource->find("m_Size") : nullptr;
+            if (!source || !offset || !size || resource->children.size() != 3 ||
+                source->kind != ValueKind::string || offset->kind != ValueKind::integer ||
+                size->kind != ValueKind::integer || offset->integer() < 0 || size->integer() < 0) {
+                throw Error("invalid streamed AudioClip resource descriptor");
+            }
+            if (size->integer() == 0) {
+                continue;
+            }
+            const auto bytes =
+                streamed_resource(context.bundle, source->string(), offset->bits, size->bits);
+            const auto hash = sha256(bytes);
+            const auto path = "Assets/Recovered/AudioData/" + hash + ".resource";
+            if (emitted.insert(hash).second) {
+                auto output = output_file(staging / path);
+                output.write(reinterpret_cast<const char*>(bytes.data()),
+                             static_cast<std::streamsize>(bytes.size()));
+                auto meta = output_file(staging / (path + ".meta"));
+                meta << "fileFormatVersion: 2\nguid: " << stable_guid("audio-resource:" + hash)
+                     << "\nDefaultImporter:\n  externalObjects: {}\n  userData: \n"
+                        "  assetBundleName: \n  assetBundleVariant: \n";
+            }
+            context.audio_resources.emplace(AssetKey(file.member_path, asset.object.path_id),
+                                            std::pair(path, bytes.size()));
+            if (!first) {
+                report << ',';
+            }
+            first = false;
+            report << "{\"member\":" << json_string(file.member_path)
+                   << ",\"path_id\":" << asset.object.path_id
+                   << ",\"source\":" << json_string(source->string())
+                   << ",\"offset\":" << offset->bits << ",\"size\":" << size->bits
+                   << ",\"resource_sha256\":" << json_string(hash)
+                   << ",\"exported_path\":" << json_string(path) << '}';
+        }
+    }
+    report << "]}\n";
+}
 void export_project(const Bundle& bundle, const Inventory& inventory,
                     const std::filesystem::path& output, const ScriptMap& scripts,
                     const std::filesystem::path& sdk_root, const std::filesystem::path& source_path,
@@ -541,13 +600,15 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
     const auto evidence = shader_evidence.empty()
                               ? nullptr
                               : read_shader_build_evidence(shader_evidence, inventory.source_hash);
-    ExportContext context{bundle, inventory, {}, {}, {}, {}, {}, {}, {}, options};
+    const auto references = read_name_references(options.reference_inputs);
+    ExportContext context(bundle, inventory, options);
     for (const auto& file : inventory.files) {
         context.names.emplace(file.member_path, plan_project_names(file, options));
+        context.binding_names.emplace(file.member_path, collect_animation_names(file, &references));
     }
     plan_locations(context, scripts);
     for (const auto& file : inventory.files) {
-        const auto names = collect_animation_names(file);
+        const auto& names = context.binding_names.at(file.member_path);
         for (const auto& asset : file.assets) {
             if (asset.class_id == 74) {
                 auto animation = recover_animation(asset, names);
@@ -584,6 +645,7 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
         version.close();
         auto manifest = output_file(staging / "Packages/manifest.json");
         manifest << "{\"dependencies\":{\"com.unity.modules.animation\":\"1.0.0\",\"com.unity."
+                    "modules.audio\":\"1.0.0\",\"com.unity."
                     "modules.assetbundle\":\"1.0.0\",\"com.unity."
                     "modules.physics\":\"1.0.0\",\"com.unity.modules.imgui\":\"1.0.0\",\"com.unity."
                     "modules.imageconversion\":\"1.0.0\",\"com.unity.modules.jsonserialize\":\"1.0."
@@ -680,16 +742,106 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                 if (asset.class_id == 91) {
                     const auto& location =
                         context.locations.at({file.member_path, asset.object.path_id});
-                    const auto named = apply_project_names(asset, context.names.at(file.member_path));
-                    auto controller = recover_controller(named, [&](PPtr pointer) {
-                        std::ostringstream reference;
-                        write_pointer(reference, context, file, location, pointer);
-                        return reference.str();
-                    });
+                    const auto named =
+                        apply_project_names(asset, context.names.at(file.member_path));
+                    auto controller = recover_controller(
+                        named,
+                        [&](PPtr pointer) {
+                            std::ostringstream reference;
+                            write_pointer(reference, context, file, location, pointer);
+                            return reference.str();
+                        },
+                        [&](std::uint32_t hash) {
+                            const auto& paths = context.binding_names.at(file.member_path).paths;
+                            const auto found = paths.find(hash);
+                            if (found == paths.end()) {
+                                throw Error("unresolved transform mask path hash " +
+                                            std::to_string(hash));
+                            }
+                            ControllerTransformPath path{hash, found->second, found->second};
+                            const auto& renamed = context.names.at(file.member_path).paths;
+                            if (const auto target = renamed.find(path.source_path);
+                                target != renamed.end()) {
+                                path.exported_path = target->second;
+                            }
+                            return path;
+                        },
+                        &references);
                     context.controllers.emplace(AssetKey(file.member_path, asset.object.path_id),
                                                 std::move(controller));
                 }
             }
+        }
+        export_audio_resources(context, staging);
+        if (!references.files.empty()) {
+            auto names = output_file(staging / "Recovery/name-references.json");
+            names << "{\"schema\":\"vrca.name-references\",\"version\":1,\"source_sha256\":"
+                  << json_string(inventory.source_hash)
+                  << ",\"runtime_parity\":\"unverified\",\"files\":[";
+            for (std::size_t i = 0; i < references.files.size(); ++i) {
+                const auto& source = references.files[i];
+                if (i) {
+                    names << ',';
+                }
+                names << "{\"input_sha256\":" << json_string(source.input_sha256)
+                      << ",\"path\":" << json_string(source.path)
+                      << ",\"sha256\":" << json_string(source.sha256) << '}';
+            }
+            const auto origins = [&](const std::set<std::size_t>& files) {
+                names << ",\"file_indices\":[";
+                bool first = true;
+                for (const auto index : files) {
+                    if (!first) {
+                        names << ',';
+                    }
+                    first = false;
+                    names << index;
+                }
+                names << "]}";
+            };
+            names << "],\"controller_machines\":[";
+            bool first = true;
+            for (const auto& [key, controller] : context.controllers) {
+                for (const auto& reference : controller.name_references) {
+                    if (!first) {
+                        names << ',';
+                    }
+                    first = false;
+                    names << "{\"member\":" << json_string(key.first)
+                          << ",\"controller\":" << key.second
+                          << ",\"source_hash\":" << reference.source_hash
+                          << ",\"full_path\":" << json_string(reference.full_path)
+                          << ",\"candidate_name\":" << json_string(reference.reference_name);
+                    origins(references.controller_names.at(reference.reference_name));
+                }
+            }
+            names << "],\"material_bindings\":[";
+            first = true;
+            for (const auto& [member, bindings] : context.binding_names) {
+                for (const auto& [hash, property] : bindings.referenced_material_properties) {
+                    auto identifier = property.substr(std::string_view("material.").size());
+                    if (const auto component = identifier.find('.'); component != identifier.npos) {
+                        identifier.resize(component);
+                    }
+                    if (!first) {
+                        names << ',';
+                    }
+                    first = false;
+                    names << "{\"member\":" << json_string(member)
+                          << ",\"packed_attribute\":" << hash
+                          << ",\"binding\":" << json_string(property)
+                          << ",\"candidate_identifier\":" << json_string(identifier);
+                    if (const auto direct = references.shader_identifiers.find(identifier);
+                        direct != references.shader_identifiers.end()) {
+                        names << ",\"origin_kind\":\"shader_identifier\"";
+                        origins(direct->second);
+                    } else {
+                        names << ",\"origin_kind\":\"implicit_texture_transform\"";
+                        origins(references.texture_transforms.at(identifier));
+                    }
+                }
+            }
+            names << "]}\n";
         }
         std::map<std::filesystem::path, std::vector<const Asset*>> grouped;
         for (const auto& file : inventory.files) {
@@ -773,7 +925,7 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
         animations << "]}\n";
         animations.close();
         auto controllers = output_file(staging / "Recovery/controllers.json");
-        controllers << "{\"schema\":\"vrca.controller-recovery\",\"version\":1,\"runtime_parity\":"
+        controllers << "{\"schema\":\"vrca.controller-recovery\",\"version\":2,\"runtime_parity\":"
                        "\"unverified\",\"controllers\":[";
         bool first_controller = true;
         for (const auto& [key, recovered] : context.controllers) {
@@ -783,7 +935,19 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
             first_controller = false;
             controllers << "{\"path_id\":" << key.second << ",\"layers\":" << recovered.layers
                         << ",\"states\":" << recovered.states
-                        << ",\"blend_trees\":" << recovered.blend_trees << ",\"issues\":[]}";
+                        << ",\"blend_trees\":" << recovered.blend_trees << ",\"exported_sha256\":"
+                        << json_string(sha256(read_file(staging / context.locations.at(key).path)))
+                        << ",\"mask_paths\":[";
+            for (std::size_t i = 0; i < recovered.mask_paths.size(); ++i) {
+                const auto& path = recovered.mask_paths[i];
+                if (i) {
+                    controllers << ',';
+                }
+                controllers << "{\"source_hash\":" << path.source_hash
+                            << ",\"source_path\":" << json_string(path.source_path)
+                            << ",\"exported_path\":" << json_string(path.exported_path) << '}';
+            }
+            controllers << "],\"issues\":[]}";
         }
         controllers << "]}\n";
         controllers.close();
@@ -908,11 +1072,14 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
         }
         auto rules = output_file(staging / "Recovery/shader-variants.json");
         std::map<std::int64_t, std::string> shader_guids;
+        std::set<std::int64_t> dummy_shaders;
         for (const auto& [key, shader] : context.shaders) {
-            (void)shader;
             shader_guids.emplace(key.second, context.locations.at(key).guid);
+            if (!shader.byte_exact) {
+                dummy_shaders.insert(key.second);
+            }
         }
-        write_shader_variant_rules(rules, inventory, shader_guids);
+        write_shader_variant_rules(rules, inventory, shader_guids, dummy_shaders);
         rules.close();
         auto report = output_file(staging / "Recovery/conversion.json");
         report << "{\"schema\":\"vrca.conversion\",\"version\":1,\"source_sha256\":"
@@ -942,9 +1109,9 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                 const auto& location =
                     context.locations.at({file.member_path, asset.object.path_id});
                 report << "{\"source_id\":" << asset.object.path_id
-                       << ",\"name\":" << json_string(asset.name)
-                       << ",\"exported_name\":"
-                       << json_string(context.names.at(file.member_path).objects.at(asset.object.path_id))
+                       << ",\"name\":" << json_string(asset.name) << ",\"exported_name\":"
+                       << json_string(
+                              context.names.at(file.member_path).objects.at(asset.object.path_id))
                        << ",\"asset_path\":" << json_string(location.path.generic_string())
                        << ",\"guid\":" << json_string(location.guid)
                        << ",\"name_matches_filename\":"
@@ -967,7 +1134,8 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                          << '\n';
         for (const auto& file : inventory.files) {
             for (const auto& asset : file.assets) {
-                const auto location = context.locations.find({file.member_path, asset.object.path_id});
+                const auto location =
+                    context.locations.find({file.member_path, asset.object.path_id});
                 if (location == context.locations.end() || location->second.path.empty() ||
                     (is_component(asset) &&
                      (asset.class_id != 1 || asset.object.path_id != asset.root_game_object))) {
@@ -980,8 +1148,8 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
         asset_identities.close();
         auto name_report = output_file(staging / "Recovery/names.json");
         name_report << "{\"schema\":\"vrca.project-names\",\"version\":1,\"source_sha256\":"
-                    << json_string(inventory.source_hash) << ",\"preserve_name_ids\":"
-                    << (options.preserve_name_ids ? "true" : "false")
+                    << json_string(inventory.source_hash)
+                    << ",\"preserve_name_ids\":" << (options.preserve_name_ids ? "true" : "false")
                     << ",\"name_provenance\":\"presentation cleanup; original names retained in "
                        "inventory\",\"objects\":[";
         bool first_name = true;
@@ -997,9 +1165,9 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                 }
                 first_name = false;
                 name_report << "{\"member\":" << json_string(file.member_path)
-                            << ",\"path_id\":" << asset.object.path_id << ",\"original\":"
-                            << json_string(asset.name) << ",\"exported\":" << json_string(name)
-                            << '}';
+                            << ",\"path_id\":" << asset.object.path_id
+                            << ",\"original\":" << json_string(asset.name)
+                            << ",\"exported\":" << json_string(name) << '}';
             }
         }
         name_report << "],\"hierarchy_paths\":[";
@@ -1014,8 +1182,9 @@ void export_project(const Bundle& bundle, const Inventory& inventory,
                 }
                 first_path = false;
                 name_report << "{\"member\":" << json_string(file.member_path)
-                            << ",\"original\":" << json_string(source) << ",\"exported\":"
-                            << json_string(target) << ",\"original_crc32\":" << unity_crc32(source)
+                            << ",\"original\":" << json_string(source)
+                            << ",\"exported\":" << json_string(target)
+                            << ",\"original_crc32\":" << unity_crc32(source)
                             << ",\"exported_crc32\":" << unity_crc32(target) << '}';
             }
         }

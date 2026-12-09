@@ -160,6 +160,7 @@ void write_inventory_json(std::ostream& output, const Bundle& bundle, const Inve
         }
         output << "{\"member\":" << json_string(file.member_path)
                << ",\"engine_version\":" << json_string(file.file.engine_version)
+               << ",\"format_version\":" << file.file.format_version
                << ",\"platform\":" << file.file.platform
                << ",\"has_type_tree\":" << (file.file.has_type_tree ? "true" : "false")
                << ",\"object_count\":" << file.assets.size() << ",\"externals\":[";

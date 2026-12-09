@@ -14,9 +14,9 @@ bool hexadecimal(std::string_view text) {
 }
 bool uuid(std::string_view text) {
     return text.size() == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' &&
-           text[23] == '-' && hexadecimal(text.substr(0, 8)) &&
-           hexadecimal(text.substr(9, 4)) && hexadecimal(text.substr(14, 4)) &&
-           hexadecimal(text.substr(19, 4)) && hexadecimal(text.substr(24, 12));
+           text[23] == '-' && hexadecimal(text.substr(0, 8)) && hexadecimal(text.substr(9, 4)) &&
+           hexadecimal(text.substr(14, 4)) && hexadecimal(text.substr(19, 4)) &&
+           hexadecimal(text.substr(24, 12));
 }
 std::string lower(std::string text) {
     for (auto& c : text) {
@@ -32,6 +32,17 @@ std::string unique_name(std::string base, std::set<std::string>& used) {
         result = base + " (" + std::to_string(index) + ')';
     }
     return result;
+}
+void add_path_mapping(ProjectNames& names, std::string source, std::string target) {
+    const auto [path, added] = names.paths.emplace(source, target);
+    if (!added && path->second != target) {
+        throw Error("incompatible hierarchy name mappings across animation roots");
+    }
+    const auto [hash, new_hash] =
+        names.path_hashes.emplace(unity_crc32(source), unity_crc32(target));
+    if (!new_hash && hash->second != unity_crc32(target)) {
+        throw Error("ambiguous source hierarchy CRC32 during name cleanup");
+    }
 }
 Value* child(Value& value, std::string_view name) {
     for (auto& entry : value.children) {
@@ -70,8 +81,7 @@ void rewrite_paths(Value& value, const ProjectNames& names, bool avatar) {
         rewrite_hashes(value, names.bone_name_hashes);
         return;
     }
-    if (avatar && value.kind == ValueKind::string &&
-        (field == "m_BoneName" || field == "m_Name")) {
+    if (avatar && value.kind == ValueKind::string && (field == "m_BoneName" || field == "m_Name")) {
         if (const auto found = names.bone_names.find(value.text); found != names.bone_names.end()) {
             value.text = found->second;
         }
@@ -83,9 +93,8 @@ void rewrite_paths(Value& value, const ProjectNames& names, bool avatar) {
 } // namespace
 
 std::string clean_object_name(std::string_view name) {
-    if (name.starts_with("prefab-id-v1_avtr_") && name.size() > 55 &&
-        uuid(name.substr(18, 36)) && name[54] == '_' &&
-        name.substr(55).find_first_not_of("0123456789") == name.npos) {
+    if (name.starts_with("prefab-id-v1_avtr_") && name.size() > 55 && uuid(name.substr(18, 36)) &&
+        name[54] == '_' && name.substr(55).find_first_not_of("0123456789") == name.npos) {
         return "Recovered Avatar";
     }
     for (;;) {
@@ -122,8 +131,8 @@ std::string project_file_stem(std::string_view name) {
     if (name.empty()) {
         return "unnamed";
     }
-    const auto valid = common_utf8_validate(
-        reinterpret_cast<const std::uint8_t*>(name.data()), name.size());
+    const auto valid =
+        common_utf8_validate(reinterpret_cast<const std::uint8_t*>(name.data()), name.size());
     if (valid.status != COMMON_UTF8_OK) {
         throw Error("invalid UTF-8 in an export name");
     }
@@ -132,9 +141,9 @@ std::string project_file_stem(std::string_view name) {
     while (offset < name.size()) {
         std::uint32_t scalar = 0;
         std::size_t count = 0;
-        const auto decoded = common_utf8_decode_one(
-            reinterpret_cast<const std::uint8_t*>(name.data() + offset), name.size() - offset,
-            &scalar, &count);
+        const auto decoded =
+            common_utf8_decode_one(reinterpret_cast<const std::uint8_t*>(name.data() + offset),
+                                   name.size() - offset, &scalar, &count);
         if (decoded.status != COMMON_UTF8_OK) {
             throw Error("invalid UTF-8 in an export name");
         }
@@ -230,17 +239,9 @@ ProjectNames plan_project_names(const AssetFile& file, ProjectOptions options) {
         const auto root = source.find('/');
         const auto exported_root = exported.find('/');
         const auto relative = root == source.npos ? "" : source.substr(root + 1);
-        const auto target = exported_root == exported.npos ? "" : exported.substr(exported_root + 1);
-        const auto [path, added] = result.paths.emplace(relative, target);
-        if (!added && path->second != target) {
-            throw Error("incompatible hierarchy name mappings across prefab roots");
-        }
-        const auto original_hash = unity_crc32(relative);
-        const auto target_hash = unity_crc32(target);
-        const auto [hash, new_hash] = result.path_hashes.emplace(original_hash, target_hash);
-        if (!new_hash && hash->second != target_hash) {
-            throw Error("ambiguous source hierarchy CRC32 during name cleanup");
-        }
+        const auto target =
+            exported_root == exported.npos ? "" : exported.substr(exported_root + 1);
+        add_path_mapping(result, relative, target);
         const auto old_name_hash = unity_crc32(asset->name);
         const auto new_name_hash = unity_crc32(name);
         const auto [bone, new_bone] = result.bone_name_hashes.emplace(old_name_hash, new_name_hash);
@@ -248,6 +249,14 @@ ProjectNames plan_project_names(const AssetFile& file, ProjectOptions options) {
             throw Error("ambiguous bone name during name cleanup");
         }
         result.bone_names.emplace(asset->name, name);
+    }
+    for (const auto& path : animator_relative_paths(file)) {
+        const auto& exported = complete_paths.at(std::string(path.source_path));
+        const auto prefix = complete_paths.at(std::string(path.scope_path)) + '/';
+        if (!exported.starts_with(prefix)) {
+            throw Error("renamed Animator descendant is outside its animation root");
+        }
+        add_path_mapping(result, std::string(path.relative_path), exported.substr(prefix.size()));
     }
     // A renamed path must not collide with any unchanged or renamed path's CRC32.
     std::map<std::uint32_t, std::string> exported_hashes;
@@ -279,7 +288,8 @@ Asset apply_project_names(const Asset& asset, const ProjectNames& names) {
                 auto* hash = child(value, "first");
                 auto* path = child(value, "second");
                 if (hash && path && path->kind == ValueKind::string) {
-                    if (const auto found = names.paths.find(path->text); found != names.paths.end()) {
+                    if (const auto found = names.paths.find(path->text);
+                        found != names.paths.end()) {
                         if (unity_crc32(path->text) != hash->bits) {
                             throw Error("invalid Avatar path hash during name cleanup");
                         }

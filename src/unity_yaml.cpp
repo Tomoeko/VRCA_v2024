@@ -27,10 +27,27 @@ template <typename T> std::string format(T value) {
     }
     return std::string(buffer, end);
 }
+std::string float32(std::uint32_t bits) {
+    if (bits == 0x7fc00000U) {
+        return "NaN";
+    }
+    if (bits == 0xffc00000U) {
+        return "-NaN";
+    }
+    return format(std::bit_cast<float>(bits));
+}
 } // namespace
+std::optional<std::string> unity_builtin_reference(const External& external, std::int64_t path_id) {
+    if (path_id <= 0 || external.type != 0 || external.path != "Library/unity default resources" ||
+        external.guid != "00000000000000000e00000000000000") {
+        return std::nullopt;
+    }
+    return "{fileID: " + std::to_string(path_id) +
+           ", guid: 0000000000000000e000000000000000, type: 0}";
+}
 std::string unity_float(std::uint64_t bits, unsigned width) {
     if (width == 4) {
-        return format(std::bit_cast<float>(std::uint32_t(bits)));
+        return float32(std::uint32_t(bits));
     }
     if (width == 8) {
         return format(std::bit_cast<double>(bits));
@@ -38,7 +55,7 @@ std::string unity_float(std::uint64_t bits, unsigned width) {
     throw Error("unsupported Unity floating-point width");
 }
 std::string unity_float(float value) {
-    return format(value);
+    return float32(std::bit_cast<std::uint32_t>(value));
 }
 void write_unity_typeless(std::ostream& output, ByteView bytes, std::size_t indent) {
     if (bytes.size() > std::numeric_limits<std::uint32_t>::max()) {

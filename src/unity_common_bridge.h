@@ -23,10 +23,17 @@ typedef struct VrcaNodeView {
 /* Owned schema, borrowed input only during this call. All returned names live
  * until vrca_schema_free. No 2021 complete-reader policy is changed. */
 VrcaSchema* vrca_schema_read(const uint8_t* bytes, size_t size, size_t* position, int has_tree,
-                             int reference_type, int big_endian);
+                             int reference_type, int big_endian, uint32_t format_version);
 void vrca_schema_free(VrcaSchema* schema);
 int32_t vrca_schema_class_id(const VrcaSchema* schema);
 uint16_t vrca_schema_script_index(const VrcaSchema* schema);
+typedef struct VrcaReferenceIdentity {
+    const char* class_name;
+    const char* namespace_name;
+    const char* assembly_name;
+} VrcaReferenceIdentity;
+/* Names borrow schema; ordinary types return three NULL pointers. */
+VrcaReferenceIdentity vrca_schema_reference_identity(const VrcaSchema* schema);
 size_t vrca_schema_node_count(const VrcaSchema* schema);
 VrcaNodeView vrca_schema_node(const VrcaSchema* schema, size_t index);
 int vrca_decompress(unsigned kind, const uint8_t* source, size_t source_size, uint8_t* output,

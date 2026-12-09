@@ -26,9 +26,11 @@ static int run(int argc, char** argv) {
                "--out NEW_DIRECTORY\n"
                "  vrca convert BUNDLE --out NEW_PROJECT [--sdk-root DIRECTORY] [--script-map "
                "FILE] [--shader-evidence DIRECTORY] [--shader-input PATH ... --unity-editor "
-               "EXECUTABLE] [--preserve-name-ids]\n"
-               "  vrca compare-controllers SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] [--project DIRECTORY]\n"
-               "  vrca compare-shaders SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] [--project DIRECTORY]\n\n"
+               "EXECUTABLE] [--reference-input FOLDER_OR_ARCHIVE ...] [--preserve-name-ids]\n"
+               "  vrca compare-controllers SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] "
+               "[--project DIRECTORY]\n"
+               "  vrca compare-shaders SOURCE --rebuilt BUNDLE [--rebuilt BUNDLE ...] [--project "
+               "DIRECTORY]\n\n"
                "Inspection reports stored member/container paths and hierarchy paths separately.\n"
                "Exit codes: 0 checked successfully; 1 error; 2 usage; 3 incomplete or "
                "mismatched.\n";
@@ -60,15 +62,16 @@ static int run(int argc, char** argv) {
         const auto bytes = vrca::read_file(argv[2]);
         const auto bundle = vrca::read_bundle(bytes);
         const auto source = vrca::inspect_bundle(bundle, vrca::sha256(bytes));
-        const auto identities = project.empty()
-                                    ? std::optional<vrca::ProjectIdentities>{}
-                                    : vrca::read_project_identities(
-                                          project / "Recovery/asset-identities.tsv", source.source_hash);
-        const bool equal = command == "compare-shaders"
-                               ? vrca::compare_shader_bundles(std::cout, source, rebuilt,
-                                                              identities ? &*identities : nullptr)
-                               : vrca::compare_controller_bundles(std::cout, source, rebuilt,
-                                                                  identities ? &*identities : nullptr);
+        const auto identities =
+            project.empty() ? std::optional<vrca::ProjectIdentities>{}
+                            : vrca::read_project_identities(
+                                  project / "Recovery/asset-identities.tsv", source.source_hash);
+        const bool equal =
+            command == "compare-shaders"
+                ? vrca::compare_shader_bundles(std::cout, source, rebuilt,
+                                               identities ? &*identities : nullptr)
+                : vrca::compare_controller_bundles(std::cout, source, rebuilt,
+                                                   identities ? &*identities : nullptr);
         return equal ? 0 : 3;
     }
     if (command != "inspect" && command != "object" && command != "convert" &&
@@ -98,21 +101,23 @@ static int run(int argc, char** argv) {
             (command == "shader-inputs" && option == "--input") ||
             (command == "convert" &&
              (option == "--script-map" || option == "--sdk-root" || option == "--shader-evidence" ||
-              option == "--preserve-name-ids"));
+              option == "--preserve-name-ids" || option == "--reference-input"));
         const bool shader_option =
             command == "convert" && (option == "--shader-input" || option == "--unity-editor");
-        if ((!allowed && !shader_option) || (option != "--input" && option != "--shader-input" &&
-                                             !seen_options.insert(option).second)) {
+        if ((!allowed && !shader_option) ||
+            (option != "--input" && option != "--shader-input" && option != "--reference-input" &&
+             !seen_options.insert(option).second)) {
             throw vrca::Error("unsupported or duplicate option for " + std::string(command) + ": " +
                               std::string(option));
         }
         if (option == "--preserve-name-ids") {
             project_options.preserve_name_ids = true;
         } else if ((option == "--match" || option == "--id" || option == "--out" ||
-             option == "--script-map" || option == "--sdk-root" || option == "--member" ||
-             option == "--shader-evidence" || option == "--input" || option == "--shader-input" ||
-             option == "--unity-editor") &&
-            i + 1 < argc) {
+                    option == "--script-map" || option == "--sdk-root" || option == "--member" ||
+                    option == "--shader-evidence" || option == "--input" ||
+                    option == "--shader-input" || option == "--unity-editor" ||
+                    option == "--reference-input") &&
+                   i + 1 < argc) {
             const std::string_view argument = argv[++i];
             if (option == "--match") {
                 match = argument;
@@ -130,6 +135,8 @@ static int run(int argc, char** argv) {
                 shader_inputs.emplace_back(argument);
             } else if (option == "--unity-editor") {
                 unity_editor = argument;
+            } else if (option == "--reference-input") {
+                project_options.reference_inputs.emplace_back(argument);
             } else {
                 std::int64_t value;
                 const auto [end, error] =

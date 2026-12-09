@@ -15,5 +15,9 @@ struct Bundle {
     [[nodiscard]] ByteView view(const BundleMember& member) const;
 };
 [[nodiscard]] Bundle read_bundle(ByteView bytes);
+// Resolves an exact member identity, optionally prefixed by archive:/OWNER/.
+// The returned bounded slice borrows bundle.payload; no host file is accessed.
+[[nodiscard]] ByteView streamed_resource(const Bundle& bundle, std::string_view source,
+                                         std::uint64_t offset, std::uint64_t size);
 [[nodiscard]] Bytes decompress(ByteView bytes, std::size_t size, unsigned kind);
 } // namespace vrca

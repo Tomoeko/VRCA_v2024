@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "vrca/project_identity.hpp"
 #include "vrca/inventory.hpp"
+#include "vrca/project_identity.hpp"
 #include <array>
 #include <compare>
 #include <iosfwd>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -82,8 +83,11 @@ struct ShaderVerification {
 // Decodes selector metadata without opening bytecode archives. Returned DXBC
 // spans are empty until populated by an archive reader.
 [[nodiscard]] std::vector<ShaderVariant> shader_variant_metadata(const Asset& asset);
+// Metadata failures may be retained explicitly only for known unverified dummies.
+// Such shaders receive no manufactured variant domain or compilation certificate.
 void write_shader_variant_rules(std::ostream& output, const Inventory& inventory,
-                                const std::map<std::int64_t, std::string>& shader_guids = {});
+                                const std::map<std::int64_t, std::string>& shader_guids = {},
+                                const std::set<std::int64_t>& dummy_shaders = {});
 // Keys have sorted, unique keyword names with aligned flags. Source aliases may
 // reuse a rebuilt row only after proving identical source payload references,
 // metadata and complete DXBC bytes. Every source row remains in the result.

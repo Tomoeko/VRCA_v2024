@@ -290,6 +290,12 @@ void export_with_shader_inputs(const Bundle& bundle, const Inventory& inventory,
         }
     }
     StagedDirectory staged(output);
+    for (const auto& input : shader_inputs) {
+        if (std::find(options.reference_inputs.begin(), options.reference_inputs.end(), input) ==
+            options.reference_inputs.end()) {
+            options.reference_inputs.push_back(input);
+        }
+    }
     const auto project = staged.path() / "ShaderValidationProject";
     std::cerr << "Preparing an isolated supplied-shader validation project\n";
     export_project(bundle, inventory, project, scripts, sdk_root, source_path, {}, options);

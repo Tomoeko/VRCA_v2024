@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "vrca/controller.hpp"
 #include "vrca/animation.hpp"
+#include "vrca/name_references.hpp"
 #include "vrca/unity_yaml.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <iomanip>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -88,6 +90,7 @@ struct Layer {
     std::vector<std::int64_t> state_ids;
     std::vector<std::size_t> state_parents;
     std::int64_t mask = 0;
+    std::vector<std::pair<std::string, float>> transform_mask;
 };
 
 // Unity 2022.3.22f1 HumanPoseMaskFromBodyMask, 0x10100ebd0. Each body part
@@ -128,9 +131,10 @@ std::array<bool, 13> body_parts(const Value& value) {
 
 class Recovery {
   public:
-    Recovery(const Asset& asset, const ControllerReference& reference)
+    Recovery(const Asset& asset, const ControllerReference& reference,
+             const ControllerPathResolver& paths, const NameReferences* names)
         : asset_(asset), root_(*asset.value), runtime_(field(root_, "m_Controller")),
-          reference_(reference) {
+          reference_(reference), paths_(paths), references_(names) {
         for (const auto& pair : array(root_, "m_TOS")) {
             const auto hash = number(pair, "first");
             const auto name = std::string(field(pair, "second").string());
@@ -155,6 +159,8 @@ class Recovery {
     const Value& root_;
     const Value& runtime_;
     const ControllerReference& reference_;
+    const ControllerPathResolver& paths_;
+    const NameReferences* references_;
     ControllerRecovery result_;
     std::map<std::uint32_t, std::string> names_;
     std::map<std::uint32_t, std::string> prefixes_;
@@ -190,6 +196,97 @@ class Recovery {
         }
         return found->second;
     }
+    std::map<std::uint32_t, std::string> machine_paths(const std::vector<Value>& selectors) {
+        std::map<std::uint32_t, std::string> paths;
+        std::set<std::uint32_t> pending;
+        for (std::size_t i = 0; i < selectors.size(); i += 2) {
+            const auto hash = number(payload(selectors[i]), "m_FullPathID");
+            if (const auto found = prefixes_.find(hash); found != prefixes_.end()) {
+                paths.emplace(hash, found->second);
+            } else {
+                pending.insert(hash);
+            }
+        }
+        if (pending.empty()) {
+            return paths;
+        }
+        std::set<std::string> destinations;
+        for (const auto& [hash, text] : names_) {
+            (void)hash;
+            for (auto arrow = text.find(" -> "); arrow != text.npos;
+                 arrow = text.find(" -> ", arrow + 4)) {
+                const auto destination = text.substr(arrow + 4);
+                if (!destination.empty() && destination.size() <= 4096) {
+                    destinations.insert(destination);
+                }
+            }
+            if (destinations.size() > 65536) {
+                throw Error("controller transition-name domain exceeds limit");
+            }
+        }
+        const auto stored_destinations = destinations;
+        if (references_) {
+            for (const auto& [candidate, origins] : references_->controller_names) {
+                (void)origins;
+                destinations.insert(candidate);
+            }
+            if (destinations.size() > 65536) {
+                throw Error("controller reference-name domain exceeds limit");
+            }
+        }
+        std::size_t tested_bytes = 0;
+        while (!pending.empty()) {
+            bool progress = false;
+            for (auto unresolved = pending.begin(); unresolved != pending.end();) {
+                std::optional<std::string> recovered;
+                std::optional<std::string> reference_name;
+                bool stored = false;
+                const auto check = [&](std::string candidate, const std::string& suffix) {
+                    if (candidate.size() > 4096) {
+                        return;
+                    }
+                    if (candidate.size() > 16 * 1024 * 1024 - tested_bytes) {
+                        throw Error("controller name recovery candidate budget exceeded");
+                    }
+                    tested_bytes += candidate.size();
+                    if (unity_crc32(candidate) == *unresolved) {
+                        if (recovered && *recovered != candidate) {
+                            throw Error("ambiguous controller machine path candidate");
+                        }
+                        recovered = std::move(candidate);
+                        if (stored_destinations.contains(suffix)) {
+                            stored = true;
+                        } else {
+                            reference_name = suffix;
+                        }
+                    }
+                };
+                for (const auto& destination : destinations) {
+                    check(destination, destination);
+                    for (const auto& [hash, parent] : paths) {
+                        (void)hash;
+                        check(parent + '.' + destination, destination);
+                    }
+                }
+                if (recovered) {
+                    if (!stored && reference_name) {
+                        result_.name_references.push_back(
+                            {*unresolved, *recovered, *reference_name});
+                    }
+                    paths.emplace(*unresolved, std::move(*recovered));
+                    unresolved = pending.erase(unresolved);
+                    progress = true;
+                } else {
+                    ++unresolved;
+                }
+            }
+            if (!progress) {
+                throw Error("unresolved controller machine path " +
+                            std::to_string(*pending.begin()));
+            }
+        }
+        return paths;
+    }
     void plan_layers() {
         const auto& machines = array(runtime_, "m_StateMachineArray");
         for (const auto& wrapped : array(runtime_, "m_LayerArray")) {
@@ -209,6 +306,7 @@ class Recovery {
             if (selectors.empty() || selectors.size() % 2 != 0) {
                 throw Error("controller selectors must be entry/exit pairs");
             }
+            const auto paths = machine_paths(selectors);
             for (std::size_t i = 0; i < selectors.size(); i += 2) {
                 Machine machine;
                 machine.entry = &payload(selectors[i]);
@@ -219,11 +317,7 @@ class Recovery {
                     number(*machine.exit, "m_FullPathID") != hash) {
                     throw Error("controller selector pair does not match");
                 }
-                const auto found = prefixes_.find(hash);
-                if (found == prefixes_.end()) {
-                    throw Error("unresolved controller machine path " + std::to_string(hash));
-                }
-                machine.path = found->second;
+                machine.path = paths.at(hash);
                 machine.id = allocate();
                 layer.machines.push_back(std::move(machine));
             }
@@ -282,11 +376,25 @@ class Recovery {
                     machine.default_state = layer.state_ids[state];
                 }
             }
-            if (!array(payload(field(runtime, "m_SkeletonMask")), "m_Data").empty()) {
-                throw Error("transform avatar masks are not yet reconstructed");
+            for (const auto& entry : array(payload(field(runtime, "m_SkeletonMask")), "m_Data")) {
+                if (!paths_) {
+                    throw Error("transform avatar masks require a source path resolver");
+                }
+                const auto hash = number(entry, "m_PathHash");
+                auto path = paths_(hash);
+                if (path.source_hash != hash || unity_crc32(path.source_path) != hash) {
+                    throw Error("transform mask path does not preserve its source identity");
+                }
+                const auto weight = real(entry, "m_Weight");
+                if (weight != 0 && weight != 1) {
+                    throw Error("unsupported nonbinary transform mask weight");
+                }
+                layer.transform_mask.emplace_back(path.exported_path, weight);
+                result_.mask_paths.push_back(std::move(path));
             }
             const auto parts = body_parts(field(runtime, "m_BodyMask"));
-            if (!std::all_of(parts.begin(), parts.end(), [](bool value) { return value; })) {
+            if (!layer.transform_mask.empty() ||
+                !std::all_of(parts.begin(), parts.end(), [](bool value) { return value; })) {
                 layer.mask = allocate();
             }
             layers_.push_back(std::move(layer));
@@ -657,15 +765,26 @@ class Recovery {
             for (const auto part : parts) {
                 output_ << "\n  - " << part;
             }
-            output_ << "\n  m_Elements: []\n";
+            output_ << "\n  m_Elements:";
+            if (layer.transform_mask.empty()) {
+                output_ << " []\n";
+            } else {
+                output_ << '\n';
+                for (const auto& [path, weight] : layer.transform_mask) {
+                    output_ << "  - m_Path: " << json_string(path)
+                            << "\n    m_Weight: " << floating(weight) << '\n';
+                }
+            }
         }
     }
 };
 } // namespace
-ControllerRecovery recover_controller(const Asset& asset, const ControllerReference& reference) {
+ControllerRecovery recover_controller(const Asset& asset, const ControllerReference& reference,
+                                      const ControllerPathResolver& paths,
+                                      const NameReferences* names) {
     if (!asset.value || asset.class_id != 91) {
         throw Error("controller recovery requires a decoded AnimatorController");
     }
-    return Recovery(asset, reference).run();
+    return Recovery(asset, reference, paths, names).run();
 }
 } // namespace vrca

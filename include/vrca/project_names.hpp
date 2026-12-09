@@ -2,13 +2,16 @@
 #pragma once
 #include "vrca/inventory.hpp"
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace vrca {
 struct ProjectOptions {
     bool preserve_name_ids = false;
+    std::vector<std::filesystem::path> reference_inputs{};
 };
 struct ProjectNames {
     std::map<std::int64_t, std::string> objects;
