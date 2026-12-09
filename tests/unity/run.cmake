@@ -7,16 +7,29 @@ if(EXISTS "${test_directory}")
     message(FATAL_ERROR "Refusing an existing test directory: ${test_directory}")
 endif()
 get_filename_component(repository "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+if(NOT DEFINED TEST_SUITE OR TEST_SUITE STREQUAL "shader-editing")
+    set(resource ShaderEditing)
+    set(test_class VrcaShaderEditingTests)
+    set(test_source ShaderEditingTests)
+    set(expected_checks 8)
+elseif(TEST_SUITE STREQUAL "shader-variants")
+    set(resource ShaderVariantFilter)
+    set(test_class VrcaShaderVariantFilterTests)
+    set(test_source ShaderVariantFilterTests)
+    set(expected_checks 8)
+else()
+    message(FATAL_ERROR "Unsupported TEST_SUITE: ${TEST_SUITE}")
+endif()
 file(MAKE_DIRECTORY "${test_directory}/Assets/Editor" "${test_directory}/ProjectSettings"
                     "${test_directory}/Packages")
 file(WRITE "${test_directory}/ProjectSettings/ProjectVersion.txt" "m_EditorVersion: 2022.3.22f1\n")
 file(WRITE "${test_directory}/Packages/manifest.json" "{\"dependencies\":{}}\n")
-configure_file("${repository}/resources/ShaderEditing.cs"
-               "${test_directory}/Assets/Editor/VrcaShaderEditing.cs" COPYONLY)
-configure_file("${CMAKE_CURRENT_LIST_DIR}/ShaderEditingTests.cs"
-               "${test_directory}/Assets/Editor/VrcaShaderEditingTests.cs" COPYONLY)
+configure_file("${repository}/resources/${resource}.cs"
+               "${test_directory}/Assets/Editor/Vrca${resource}.cs" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/${test_source}.cs"
+               "${test_directory}/Assets/Editor/${test_class}.cs" COPYONLY)
 execute_process(COMMAND "${UNITY_EDITOR}" -batchmode -nographics -quit
-    -projectPath "${test_directory}" -executeMethod VrcaShaderEditingTests.Run
+    -projectPath "${test_directory}" -executeMethod "${test_class}.Run"
     -logFile "${test_directory}/unity.log"
     RESULT_VARIABLE result TIMEOUT 300)
 if(NOT result STREQUAL "0" OR NOT EXISTS "${test_directory}/passed.json")
@@ -25,7 +38,7 @@ endif()
 file(READ "${test_directory}/passed.json" report)
 string(JSON passed GET "${report}" passed)
 string(JSON checks GET "${report}" checks)
-if(NOT passed OR NOT checks EQUAL 8)
-    message(FATAL_ERROR "Incomplete shader editing checks")
+if(NOT passed OR NOT checks EQUAL expected_checks)
+    message(FATAL_ERROR "Incomplete ${test_class} checks")
 endif()
-message(STATUS "Passed ${checks} shader editing checks")
+message(STATUS "Passed ${checks} ${test_class} checks")

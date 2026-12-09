@@ -205,7 +205,9 @@ public sealed class VrcaShaderVariantFilter : IPreprocessShaders
             throw new InvalidDataException("Shader rules are unavailable or a build audit is already active");
         }
         requested = new HashSet<string>(paths.Select(AssetDatabase.AssetPathToGUID), StringComparer.Ordinal);
-        requestedDummies = new HashSet<string>(requested.Where(dummyShaders.Contains), StringComparer.Ordinal);
+        requestedDummies = new HashSet<string>(paths.Where(IsRecoveryDummy)
+            .Select(AssetDatabase.AssetPathToGUID), StringComparer.Ordinal);
+        dummyShaders.UnionWith(requestedDummies);
         requested.ExceptWith(requestedDummies);
         foreach (string guid in requested)
         {
